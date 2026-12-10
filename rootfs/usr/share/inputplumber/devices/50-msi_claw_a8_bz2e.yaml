@@ -138,7 +138,8 @@ source_devices:
 
   # IMU (AMD SFH)
   # Preserve direct sysfs polling: the AMD SFH buffer trigger can be too slow
-  # for gamepad motion. Keep the upstream SI scale corrections and orientation.
+  # for gamepad motion. The SkorionOS SFH 1.1 driver already corrects the
+  # sensor report scale, so do not apply the upstream compensation again.
   - group: imu
     iio:
       name: gyro_3d
@@ -149,8 +150,8 @@ source_devices:
           x: [1, 0, 0]
           y: [0, 0, 1]
           z: [0, 1, 0]
-        accel_correction: 10.0 # adm_sfh rdesktop scale compensation
-        gyro_correction: 100.0
+        accel_correction: 1.0
+        gyro_correction: 1.0
   - group: imu
     iio:
       name: accel_3d
@@ -161,8 +162,8 @@ source_devices:
           x: [-1, 0, 0]
           y: [0, 0, 1]
           z: [0, -1, 0]
-        accel_correction: 10.0 # adm_sfh rdesktop scale compensation
-        gyro_correction: 100.0
+        accel_correction: 1.0
+        gyro_correction: 1.0
 
 # Optional configuration for the composite device
 options:
