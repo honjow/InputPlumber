@@ -4,7 +4,7 @@ use std::{
     fmt::Debug,
     fs::File,
     sync::mpsc::{channel, Receiver, TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use packed_struct::{
@@ -17,9 +17,10 @@ use crate::{
     config::CompositeDeviceConfig,
     drivers::steam_deck::{
         hid_report::{
-            PackedHapticPulseReport, PackedHapticReport, PackedInputDataReport, PackedRumbleReport,
-            ReportType, StringAttribute, PAD_FORCE_MAX, PAD_X_MAX, PAD_X_MIN, PAD_Y_MAX, PAD_Y_MIN,
-            STICK_FORCE_MAX, STICK_X_MAX, STICK_X_MIN, STICK_Y_MAX, STICK_Y_MIN, TRIGG_MAX,
+            PackedInputDataReport, PackedTriggerHapticPulse, PackedTriggerRepeatedHapticPulse,
+            PackedTriggerVibration, PackedTriggerVibrationExtended, ReportType, StringAttribute,
+            PAD_FORCE_MAX, PAD_X_MAX, PAD_X_MIN, PAD_Y_MAX, PAD_Y_MIN, STICK_FORCE_MAX,
+            STICK_X_MAX, STICK_X_MIN, STICK_Y_MAX, STICK_Y_MIN, TRIGG_MAX,
         },
         report_descriptor::CONTROLLER_DESCRIPTOR,
         ProductId, DECK_MPS2_TO_ACCEL_RAW, DECK_RAD_S_TO_GYRO_RAW, VID,
@@ -34,7 +35,8 @@ use crate::{
             native::{NativeEvent, ScheduledNativeEvent},
             value::{
                 denormalize_accel_value_i16, denormalize_gyro_value_i16,
-                denormalize_signed_value_i16, denormalize_unsigned_value_u16, InputValue,
+                denormalize_signed_value_i16, denormalize_unsigned_value_u16, scale_accel_vector,
+                InputValue,
             },
         },
         output_capability::{Haptic, OutputCapability},
@@ -52,6 +54,20 @@ use super::{
 // each other for chords.
 const MIN_CHORD_TIME: Duration = Duration::from_millis(80);
 
+// A real Steam Deck sends an input report every 8ms.
+const REPORT_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Events that cannot wait for the next frame.
+fn is_instant_event(capability: &Capability) -> bool {
+    matches!(
+        capability,
+        Capability::Gamepad(Gamepad::Button(_))
+            | Capability::Touchscreen(Touch::Button(_))
+            | Capability::Touchpad(Touchpad::LeftPad(Touch::Button(_)))
+            | Capability::Touchpad(Touchpad::RightPad(Touch::Button(_)))
+    )
+}
+
 pub struct SteamDeckUhidDevice {
     board_serial: String,
     chip_id: [u8; 15],
@@ -61,6 +77,10 @@ pub struct SteamDeckUhidDevice {
     /// a particular result with 'GetReport'
     current_report: ReportType,
     device: Option<UHIDDevice<File>>,
+    /// Set when input arrived that must be sent without waiting for the next report.
+    flush_pending: bool,
+    /// Deadline for the next report, advanced by the interval so it cannot drift.
+    next_report: Instant,
     lizard_mode_enabled: bool,
     queued_events: Vec<ScheduledNativeEvent>,
     /// Which string attribute the last GetStringAttribute SetReport asked for.
@@ -88,6 +108,8 @@ impl SteamDeckUhidDevice {
             config_rx: None,
             current_report: ReportType::InputData,
             device: None,
+            flush_pending: false,
+            next_report: Instant::now(),
             lizard_mode_enabled: false,
             queued_events: vec![],
             requested_string_attribute: StringAttribute::default(),
@@ -114,6 +136,25 @@ impl SteamDeckUhidDevice {
         })?;
 
         Ok(device)
+    }
+
+    /// Whether a report goes out now, because input demanded it or the interval elapsed.
+    fn write_frame_now(&self) -> bool {
+        self.flush_pending || Instant::now() >= self.next_report
+    }
+
+    fn write_pending_state(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.write_frame_now() {
+            return Ok(());
+        }
+        self.flush_pending = false;
+        self.next_report = (self.next_report + REPORT_INTERVAL).max(Instant::now());
+
+        // The frame advances once per report that reaches the host.
+        let frame = self.state.frame.to_primitive();
+        self.state.frame = Integer::from_primitive(frame.wrapping_add(1));
+
+        self.write_state()
     }
 
     /// Write the current device state to the device
@@ -376,14 +417,14 @@ impl SteamDeckUhidDevice {
                         ));
                     }
                     if let Some(y) = y {
-                        self.state.roll = Integer::from_primitive(denormalize_gyro_value_i16(
-                            y,
+                        self.state.yaw = Integer::from_primitive(denormalize_gyro_value_i16(
+                            -y,
                             DECK_RAD_S_TO_GYRO_RAW,
                         ));
                     }
                     if let Some(z) = z {
-                        self.state.yaw = Integer::from_primitive(denormalize_gyro_value_i16(
-                            -z,
+                        self.state.roll = Integer::from_primitive(denormalize_gyro_value_i16(
+                            z,
                             DECK_RAD_S_TO_GYRO_RAW,
                         ));
                     }
@@ -391,6 +432,7 @@ impl SteamDeckUhidDevice {
             }
             Capability::Accelerometer(_) => {
                 if let InputValue::Vector3 { x, y, z } = value {
+                    let (x, y, z) = scale_accel_vector(x, y, z, DECK_MPS2_TO_ACCEL_RAW);
                     if let Some(x) = x {
                         self.state.accel_x = Integer::from_primitive(denormalize_accel_value_i16(
                             x,
@@ -398,14 +440,14 @@ impl SteamDeckUhidDevice {
                         ));
                     }
                     if let Some(y) = y {
-                        self.state.accel_z = Integer::from_primitive(denormalize_accel_value_i16(
-                            y,
+                        self.state.accel_y = Integer::from_primitive(denormalize_accel_value_i16(
+                            -y,
                             DECK_MPS2_TO_ACCEL_RAW,
                         ));
                     }
                     if let Some(z) = z {
-                        self.state.accel_y = Integer::from_primitive(denormalize_accel_value_i16(
-                            -z,
+                        self.state.accel_z = Integer::from_primitive(denormalize_accel_value_i16(
+                            z,
                             DECK_MPS2_TO_ACCEL_RAW,
                         ));
                     }
@@ -440,7 +482,7 @@ impl SteamDeckUhidDevice {
 
         let data = match self.current_report {
             ReportType::GetAttributesValues => {
-                log::debug!("Sending attribute data");
+                log::trace!("Sending attribute data");
                 // No idea what these bytes mean, but this is
                 // what is sent from the real device.
                 let data = [
@@ -517,7 +559,7 @@ impl SteamDeckUhidDevice {
                     StringAttribute::BoardSerial => &self.board_serial,
                     _ => &self.serial_number,
                 };
-                log::debug!("Sending {attribute:?}: {value}");
+                log::trace!("Sending {attribute:?}: {value}");
                 let mut serial_data = value.as_bytes().to_vec();
                 let mut data = vec![
                     0x0,
@@ -530,7 +572,7 @@ impl SteamDeckUhidDevice {
                 data
             }
             ReportType::GetChipId => {
-                log::debug!("Sending Chip ID: {:?}", self.chip_id);
+                log::trace!("Sending Chip ID: {:?}", self.chip_id);
                 let mut data = vec![0x00, ReportType::GetChipId as u8, 0x11, 0x00];
                 let mut chip_id = self.chip_id.to_vec();
                 data.append(&mut chip_id);
@@ -581,50 +623,79 @@ impl SteamDeckUhidDevice {
                     .get(2)
                     .map(|byte| StringAttribute::from(*byte))
                     .unwrap_or_default();
-                log::debug!("String attribute requested: {attribute:?}");
+                log::trace!("String attribute requested: {attribute:?}");
                 self.requested_string_attribute = attribute;
                 vec![]
             }
-            ReportType::TriggerHapticCommand => {
+            ReportType::TriggerHapticPulse => {
                 let buf = data.as_slice().try_into()?;
-                let packed_haptic_report = match PackedHapticReport::unpack(buf) {
+                let packed_trigger_haptic_pulse = match PackedTriggerHapticPulse::unpack(buf) {
                     Ok(r) => r,
                     Err(e) => {
-                        log::error!("Got error unpacking buffer as PackedHapticReport {e:?}");
+                        log::error!("Got error unpacking buffer as PackedTriggerHapticPulse {e:?}");
                         return Ok(vec![]);
                     }
                 };
-                log::trace!("Got PackedHapticReport: {packed_haptic_report}");
-                let event = OutputEvent::SteamDeckHaptics(packed_haptic_report);
+                log::trace!("Got PackedTriggerHapticPulse: {packed_trigger_haptic_pulse:?}");
+                let event = OutputEvent::TriggerHapticPulse(packed_trigger_haptic_pulse);
                 vec![event]
             }
-            ReportType::TriggerHapticPulse => {
+            ReportType::TriggerRepeatedHapticPulse => {
                 let buf = data
                     .get(..10)
-                    .ok_or("Buffer too short for PackedHapticPulseReport")?
+                    .ok_or("Buffer too short for PackedTriggerRepeatedHapticPulse")?
                     .try_into()?;
-                let report = match PackedHapticPulseReport::unpack(buf) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::error!("Got error unpacking buffer as PackedHapticPulseReport {e:?}");
-                        return Ok(vec![]);
-                    }
-                };
-                log::debug!("Got PackedHapticPulseReport: {report:?}");
-                vec![OutputEvent::SteamDeckHapticPulse(report)]
+                let packed_trigger_repeated_haptic_pulse =
+                    match PackedTriggerRepeatedHapticPulse::unpack(buf) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            log::error!(
+                            "Got error unpacking buffer as PackedTriggerRepeatedHapticPulse {e:?}"
+                        );
+                            return Ok(vec![]);
+                        }
+                    };
+                log::trace!(
+                    "Got PackedTriggerRepeatedHapticPulse: {packed_trigger_repeated_haptic_pulse:?}"
+                );
+                vec![OutputEvent::TriggerRepeatedHapticPulse(
+                    packed_trigger_repeated_haptic_pulse,
+                )]
             }
-            ReportType::TriggerRumbleCommand => {
+            ReportType::TriggerVibration => {
                 let buf = data.as_slice().try_into()?;
-                let packed_rumble_report = match PackedRumbleReport::unpack(buf) {
+                let packed_trigger_vibration = match PackedTriggerVibration::unpack(buf) {
                     Ok(r) => r,
                     Err(e) => {
-                        log::error!("Got error unpacking buffer as PackedRumbleReport {e:?}");
+                        log::error!("Got error unpacking buffer as PackedTriggerVibration {e:?}");
                         return Ok(vec![]);
                     }
                 };
-                log::trace!("Got PackedRumbleReport: {packed_rumble_report}");
-                let event = OutputEvent::SteamDeckRumble(packed_rumble_report);
+                log::trace!("Got PackedTriggerVibration: {packed_trigger_vibration:?}");
+                let event = OutputEvent::TriggerVibration(packed_trigger_vibration);
                 vec![event]
+            }
+            ReportType::TriggerVibrationExtended => {
+                let buf = data
+                    .get(..12)
+                    .ok_or("Buffer too short for PackedTriggerVibrationExtended")?
+                    .try_into()?;
+                let packed_trigger_vibration_extended =
+                    match PackedTriggerVibrationExtended::unpack(buf) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            log::error!(
+                                "Got error unpacking buffer as PackedTriggerVibrationExtended {e:?}"
+                            );
+                            return Ok(vec![]);
+                        }
+                    };
+                log::trace!(
+                    "Got PackedTriggerVibrationExtended: {packed_trigger_vibration_extended:?}"
+                );
+                vec![OutputEvent::TriggerVibrationExtended(
+                    packed_trigger_vibration_extended,
+                )]
             }
             // Don't care about other types
             _ => {
@@ -748,7 +819,7 @@ impl TargetInputDevice for SteamDeckUhidDevice {
                 _ => {}
             };
 
-            log::debug!(
+            log::trace!(
                 "Found Steam Deck target config: {} {} PID: {:?}",
                 device_config.vendor,
                 device_config.name,
@@ -768,6 +839,9 @@ impl TargetInputDevice for SteamDeckUhidDevice {
     /// Update device state with input events
     fn write_event(&mut self, event: NativeEvent) -> Result<(), InputError> {
         log::trace!("Received event: {event:?}");
+        if is_instant_event(&event.as_capability()) {
+            self.flush_pending = true;
+        }
         self.update_state(event);
 
         Ok(())
@@ -876,23 +950,17 @@ impl TargetOutputDevice for SteamDeckUhidDevice {
             return Ok(vec![]);
         };
 
-        // Increment the frame
-        let frame = self.state.frame.to_primitive();
-        self.state.frame = Integer::from_primitive(frame.wrapping_add(1));
-
         let event = match device.read() {
             Ok(event) => event,
             Err(err) => match err {
                 StreamError::Io(_e) => {
                     //log::error!("Error reading from UHID device: {e:?}");
-                    // Write the current state
-                    self.write_state()?;
+                    self.write_pending_state()?;
                     return Ok(vec![]);
                 }
                 StreamError::UnknownEventType(e) => {
-                    log::debug!("Unknown event type: {:?}", e);
-                    // Write the current state
-                    self.write_state()?;
+                    log::warn!("Unknown event type: {:?}", e);
+                    self.write_pending_state()?;
                     return Ok(vec![]);
                 }
             },
@@ -903,13 +971,13 @@ impl TargetOutputDevice for SteamDeckUhidDevice {
             // This is sent when the HID device is started. Consider this as an answer to
             // UHID_CREATE. This is always the first event that is sent.
             uhid_virt::OutputEvent::Start { dev_flags: _ } => {
-                log::debug!("Start event received");
+                log::trace!("Start event received");
                 vec![]
             }
             // This is sent when the HID device is stopped. Consider this as an answer to
             // UHID_DESTROY.
             uhid_virt::OutputEvent::Stop => {
-                log::debug!("Stop event received");
+                log::trace!("Stop event received");
                 vec![]
             }
             // This is sent when the HID device is opened. That is, the data that the HID
@@ -918,13 +986,13 @@ impl TargetOutputDevice for SteamDeckUhidDevice {
             // there is actually no other process that reads your data so there is no need to
             // send UHID_INPUT events to the kernel.
             uhid_virt::OutputEvent::Open => {
-                log::debug!("Open event received");
+                log::trace!("Open event received");
                 vec![]
             }
             // This is sent when there are no more processes which read the HID data. It is
             // the counterpart of UHID_OPEN and you may as well ignore this event.
             uhid_virt::OutputEvent::Close => {
-                log::debug!("Close event received");
+                log::trace!("Close event received");
                 vec![]
             }
             // This is sent if the HID device driver wants to send raw data to the I/O
@@ -972,8 +1040,7 @@ impl TargetOutputDevice for SteamDeckUhidDevice {
             }
         };
 
-        // Write the current state
-        self.write_state()?;
+        self.write_pending_state()?;
 
         Ok(output_events)
     }

@@ -1,3 +1,5 @@
+# Acer
+dmi:*svnAcer:*rnF900_PTG:*
 # Anbernic
 dmi:*svnAnbernic:pnWin600:*
 # AOKZOE A1
@@ -10,6 +12,8 @@ dmi:*svnASUSTeKCOMPUTERINC.:*rnRC72LA:*
 # ASUS ROG Xbox Ally/X
 dmi:*svnASUSTeKCOMPUTERINC.:*rnRC73XA:*
 dmi:*svnASUSTeKCOMPUTERINC.:*rnRC73YA:*
+# ASUS ROG Xbox Ally X20
+dmi:*svnASUS:*rnRC74XA:*
 # ASUS ROG Flow Z13 (2025)
 dmi:*svnASUSTeKCOMPUTERINC.:*rnGZ302EA:*
 # AYANEO 2
@@ -40,6 +44,7 @@ dmi:*svnAYANEO:pnAIRPro:*
 # AYANEO Flip
 dmi:*svnAYANEO:pnFLIPDS:*
 dmi:*svnAYANEO:pnFLIP1SDS:*
+dmi:*svnAYANEO:pnFLIP1SKB:*
 dmi:*svnAYANEO:pnFLIPKB:*
 # AYANEO Kun
 dmi:*svnAYANEO:pnAYANEOKUN:*
@@ -111,6 +116,8 @@ dmi:*svnONE-NETBOOK:pnONEXPLAYERF1Pro:*
 dmi:*svnONE-NETBOOK:pnONEXPLAYERX1A:*
 dmi:*svnONE-NETBOOK:pnONEXPLAYERX1i:*
 dmi:*svnONE-NETBOOK:pnONEXPLAYERX1mini:*
+# OneXPlayer X2 Mini
+dmi:*svnONE-NETBOOK:*pnONEXPLAYERX2Mini:*
 # OneXPlayer X2 Mini Pro
 dmi:*svnONE-NETBOOK:*pnONEXPLAYERX2MiniPRO:*
 # OneXPlayer G1

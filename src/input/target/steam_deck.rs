@@ -24,9 +24,10 @@ use virtual_usb::{
 use crate::{
     drivers::steam_deck::{
         hid_report::{
-            PackedHapticReport, PackedInputDataReport, PackedRumbleReport, ReportType,
-            StringAttribute, PAD_FORCE_MAX, PAD_X_MAX, PAD_X_MIN, PAD_Y_MAX, PAD_Y_MIN,
-            STICK_FORCE_MAX, STICK_X_MAX, STICK_X_MIN, STICK_Y_MAX, STICK_Y_MIN, TRIGG_MAX,
+            PackedInputDataReport, PackedTriggerHapticPulse, PackedTriggerRepeatedHapticPulse,
+            PackedTriggerVibration, PackedTriggerVibrationExtended, ReportType, StringAttribute,
+            PAD_FORCE_MAX, PAD_X_MAX, PAD_X_MIN, PAD_Y_MAX, PAD_Y_MIN, STICK_FORCE_MAX,
+            STICK_X_MAX, STICK_X_MIN, STICK_Y_MAX, STICK_Y_MIN, TRIGG_MAX,
         },
         report_descriptor::{CONTROLLER_DESCRIPTOR, KEYBOARD_DESCRIPTOR, MOUSE_DESCRIPTOR},
         ProductId, DECK_MPS2_TO_ACCEL_RAW, DECK_RAD_S_TO_GYRO_RAW, VID,
@@ -41,7 +42,8 @@ use crate::{
             native::{NativeEvent, ScheduledNativeEvent},
             value::{
                 denormalize_accel_value_i16, denormalize_gyro_value_i16,
-                denormalize_signed_value_i16, denormalize_unsigned_value_u16, InputValue,
+                denormalize_signed_value_i16, denormalize_unsigned_value_u16, scale_accel_vector,
+                InputValue,
             },
         },
         output_capability::{Haptic, OutputCapability},
@@ -103,7 +105,7 @@ impl SteamDeckDevice {
         persistent_id: &str,
     ) -> Result<Self, Box<dyn Error>> {
         // Ensure the vhci_hcd kernel module is loaded
-        log::debug!("Ensuring vhci_hcd kernel module is loaded");
+        log::trace!("Ensuring vhci_hcd kernel module is loaded");
         if let Err(e) = load_vhci_hcd() {
             return Err(e.to_string().into());
         }
@@ -222,7 +224,7 @@ impl SteamDeckDevice {
     }
 
     /// Handle any non-standard IN transfers (device -> host) for the gamepad iface
-    fn handle_xfer_in(&self, xfer: Xfer) -> Option<Reply> {
+    fn handle_xfer_in(&mut self, xfer: Xfer) -> Option<Reply> {
         // IN transfers do not have a setup request.
         let endpoint = xfer.ep;
 
@@ -274,7 +276,7 @@ impl SteamDeckDevice {
                         // Reply based on the currently set report
                         match self.current_report {
                             ReportType::GetAttributesValues => {
-                                log::debug!("Sending attribute data");
+                                log::trace!("Sending attribute data");
                                 // No idea what these bytes mean, but this is
                                 // what is sent from the real device.
                                 let data = [
@@ -351,7 +353,7 @@ impl SteamDeckDevice {
                                     StringAttribute::BoardSerial => &self.board_serial,
                                     _ => &self.serial_number,
                                 };
-                                log::debug!("Sending {attribute:?}: {value}");
+                                log::trace!("Sending {attribute:?}: {value}");
                                 let mut serial_data = value.as_bytes().to_vec();
                                 let mut data = vec![
                                     ReportType::GetStringAttribute as u8,
@@ -363,7 +365,7 @@ impl SteamDeckDevice {
                                 Reply::from_xfer(xfer, data.as_slice())
                             }
                             ReportType::GetChipId => {
-                                log::debug!("Sending Chip ID: {:?}", self.chip_id);
+                                log::trace!("Sending Chip ID: {:?}", self.chip_id);
                                 let mut data = vec![ReportType::GetChipId as u8, 0x11, 0x00];
                                 let mut chip_id = self.chip_id.to_vec();
                                 data.append(&mut chip_id);
@@ -390,7 +392,11 @@ impl SteamDeckDevice {
     }
 
     // Handle IN transfers (device -> host) for the gamepad interface
-    fn handle_xfer_in_gamepad(&self, xfer: Xfer) -> Reply {
+    fn handle_xfer_in_gamepad(&mut self, xfer: Xfer) -> Reply {
+        // The frame advances once per report that reaches the host.
+        let frame = self.state.frame.to_primitive();
+        self.state.frame = Integer::from_primitive(frame.wrapping_add(1));
+
         // Pack the state
         let report_data = match self.state.pack() {
             Ok(data) => data,
@@ -410,13 +416,13 @@ impl SteamDeckDevice {
         //log::trace!("Got OUT transfer for endpoint: {}", xfer.ep);
 
         let Some(setup) = xfer.header() else {
-            log::debug!("No setup request in OUT xfer");
+            log::warn!("No setup request in OUT xfer {xfer:?}");
             return;
         };
 
         // Only handle Class requests
         if setup.request_type() != Type::Class {
-            log::debug!("Unknown request type");
+            log::warn!("Unknown request type {xfer:?}");
             return;
         }
 
@@ -439,12 +445,12 @@ impl SteamDeckDevice {
 
                 // The first byte contains the report type
                 let Some(first_byte) = data.first() else {
-                    log::debug!("Unable to determine report type from empty report");
+                    log::warn!("Unable to determine report type from empty report");
                     return;
                 };
 
                 let Ok(report_type) = ReportType::try_from(*first_byte) else {
-                    log::debug!("Invalid report type: {first_byte}");
+                    log::warn!("Invalid report type: {first_byte}");
                     return;
                 };
 
@@ -453,17 +459,17 @@ impl SteamDeckDevice {
                     // ClearDigitalMappings gets called to take the controller out of lizard
                     // mode so that Steam can control it directly.
                     ReportType::ClearDigitalMappings => {
-                        log::debug!("Disabling lizard mode");
+                        log::trace!("Disabling lizard mode");
                         self.lizard_mode_enabled = false;
                     }
                     ReportType::GetAttributesValues => {
-                        log::debug!("Attribute requested");
+                        log::trace!("Attribute requested");
                         self.current_report = ReportType::GetAttributesValues;
                     }
                     // SetDefaultDigitalMappings sets the device in lizard mode, so it can run
                     // without Steam.
                     ReportType::SetDefaultDigitalMappings => {
-                        log::debug!("Setting lizard mode enabled");
+                        log::trace!("Setting lizard mode enabled");
                         self.lizard_mode_enabled = true;
                     }
                     // Configure the next GET_REPORT call to return the
@@ -473,18 +479,18 @@ impl SteamDeckDevice {
                             .get(2)
                             .map(|byte| StringAttribute::from(*byte))
                             .unwrap_or_default();
-                        log::debug!("String attribute requested: {attribute:?}");
+                        log::trace!("String attribute requested: {attribute:?}");
                         self.requested_string_attribute = attribute;
                         self.current_report = ReportType::GetStringAttribute;
                     }
                     // Configure the next GET_REPORT call to return the serial
                     // number.
                     ReportType::GetChipId => {
-                        log::debug!("Chip ID requested");
+                        log::trace!("Chip ID requested");
                         self.current_report = ReportType::GetChipId;
                     }
-                    ReportType::TriggerHapticCommand => {
-                        self.current_report = ReportType::TriggerHapticCommand;
+                    ReportType::TriggerHapticPulse => {
+                        self.current_report = ReportType::TriggerHapticPulse;
 
                         let buf = match data.as_slice().try_into() {
                             Ok(buffer) => buffer,
@@ -494,19 +500,54 @@ impl SteamDeckDevice {
                             }
                         };
 
-                        let packed_haptic_report = match PackedHapticReport::unpack(buf) {
-                            Ok(report) => report,
-                            Err(e) => {
-                                log::error!("Failed to process Haptic Command: {e}");
-                                return;
-                            }
-                        };
-                        //log::trace!("Got PackedHapticReport: {packed_haptic_report}");
-                        let event = OutputEvent::SteamDeckHaptics(packed_haptic_report);
+                        let packed_trigger_haptic_pulse =
+                            match PackedTriggerHapticPulse::unpack(buf) {
+                                Ok(report) => report,
+                                Err(e) => {
+                                    log::error!("Failed to process Haptic Command: {e}");
+                                    return;
+                                }
+                            };
+                        log::trace!(
+                            "Got PackedTriggerHapticPulse: {packed_trigger_haptic_pulse:?}"
+                        );
+                        let event = OutputEvent::TriggerHapticPulse(packed_trigger_haptic_pulse);
                         self.output_event = Some(event);
                     }
-                    ReportType::TriggerRumbleCommand => {
-                        self.current_report = ReportType::TriggerRumbleCommand;
+                    ReportType::TriggerRepeatedHapticPulse => {
+                        self.current_report = ReportType::TriggerRepeatedHapticPulse;
+
+                        let Some(slice) = data.get(..10) else {
+                            log::error!("Buffer too short for Haptic Pulse");
+                            return;
+                        };
+
+                        let buf: &[u8; 10] = match slice.try_into() {
+                            Ok(buffer) => buffer,
+                            Err(e) => {
+                                log::error!("Failed to process Haptic Pulse: {e}");
+                                return;
+                            }
+                        };
+
+                        let packed_trigger_repeated_haptic_pulse =
+                            match PackedTriggerRepeatedHapticPulse::unpack(buf) {
+                                Ok(report) => report,
+                                Err(e) => {
+                                    log::error!("Failed to process Haptic Pulse: {e}");
+                                    return;
+                                }
+                            };
+                        log::trace!(
+                            "Got PackedTriggerRepeatedHapticPulse: {packed_trigger_repeated_haptic_pulse:?}"
+                        );
+                        let event = OutputEvent::TriggerRepeatedHapticPulse(
+                            packed_trigger_repeated_haptic_pulse,
+                        );
+                        self.output_event = Some(event);
+                    }
+                    ReportType::TriggerVibration => {
+                        self.current_report = ReportType::TriggerVibration;
 
                         let buf = match data.as_slice().try_into() {
                             Ok(buffer) => buffer,
@@ -516,15 +557,49 @@ impl SteamDeckDevice {
                             }
                         };
 
-                        let packed_rumble_report = match PackedRumbleReport::unpack(buf) {
+                        let packed_trigger_vibration = match PackedTriggerVibration::unpack(buf) {
                             Ok(report) => report,
                             Err(e) => {
                                 log::error!("Failed to process Rumble Command: {e}");
                                 return;
                             }
                         };
-                        //log::trace!("Got PackedRumbleReport: {packed_rumble_report}");
-                        let event = OutputEvent::SteamDeckRumble(packed_rumble_report);
+                        log::trace!("Got PackedTriggerVibration: {packed_trigger_vibration:?}");
+                        let event = OutputEvent::TriggerVibration(packed_trigger_vibration);
+                        self.output_event = Some(event);
+                    }
+                    ReportType::TriggerVibrationExtended => {
+                        self.current_report = ReportType::TriggerVibrationExtended;
+
+                        let Some(slice) = data.get(..12) else {
+                            log::error!("Buffer too short for Trigger Vibration Extended");
+                            return;
+                        };
+
+                        let buf: &[u8; 12] = match slice.try_into() {
+                            Ok(buffer) => buffer,
+                            Err(e) => {
+                                log::error!("Failed to process Trigger Vibration Extended: {e}");
+                                return;
+                            }
+                        };
+
+                        let packed_trigger_vibration_extended =
+                            match PackedTriggerVibrationExtended::unpack(buf) {
+                                Ok(report) => report,
+                                Err(e) => {
+                                    log::error!(
+                                        "Failed to process Trigger Vibration Extended: {e}"
+                                    );
+                                    return;
+                                }
+                            };
+                        log::trace!(
+                            "Got PackedTriggerVibrationExtended: {packed_trigger_vibration_extended:?}"
+                        );
+                        let event = OutputEvent::TriggerVibrationExtended(
+                            packed_trigger_vibration_extended,
+                        );
                         self.output_event = Some(event);
                     }
                     _ => {
@@ -783,14 +858,14 @@ impl SteamDeckDevice {
                         ));
                     }
                     if let Some(y) = y {
-                        self.state.roll = Integer::from_primitive(denormalize_gyro_value_i16(
-                            y,
+                        self.state.yaw = Integer::from_primitive(denormalize_gyro_value_i16(
+                            -y,
                             DECK_RAD_S_TO_GYRO_RAW,
                         ));
                     }
                     if let Some(z) = z {
-                        self.state.yaw = Integer::from_primitive(denormalize_gyro_value_i16(
-                            -z,
+                        self.state.roll = Integer::from_primitive(denormalize_gyro_value_i16(
+                            z,
                             DECK_RAD_S_TO_GYRO_RAW,
                         ));
                     }
@@ -798,6 +873,7 @@ impl SteamDeckDevice {
             }
             Capability::Accelerometer(_) => {
                 if let InputValue::Vector3 { x, y, z } = value {
+                    let (x, y, z) = scale_accel_vector(x, y, z, DECK_MPS2_TO_ACCEL_RAW);
                     if let Some(x) = x {
                         self.state.accel_x = Integer::from_primitive(denormalize_accel_value_i16(
                             x,
@@ -805,14 +881,14 @@ impl SteamDeckDevice {
                         ));
                     }
                     if let Some(y) = y {
-                        self.state.accel_z = Integer::from_primitive(denormalize_accel_value_i16(
-                            y,
+                        self.state.accel_y = Integer::from_primitive(denormalize_accel_value_i16(
+                            -y,
                             DECK_MPS2_TO_ACCEL_RAW,
                         ));
                     }
                     if let Some(z) = z {
-                        self.state.accel_y = Integer::from_primitive(denormalize_accel_value_i16(
-                            -z,
+                        self.state.accel_z = Integer::from_primitive(denormalize_accel_value_i16(
+                            z,
                             DECK_MPS2_TO_ACCEL_RAW,
                         ));
                     }
@@ -915,7 +991,7 @@ impl TargetInputDevice for SteamDeckDevice {
 
     /// Stop the virtual USB read/write threads
     fn stop(&mut self) -> Result<(), InputError> {
-        log::debug!("Stopping virtual Deck controller");
+        log::trace!("Stopping virtual Deck controller");
         let xfer = {
             let Some(device) = self.device.as_mut() else {
                 return Ok(());
@@ -937,7 +1013,7 @@ impl TargetInputDevice for SteamDeckDevice {
             }
         }
 
-        log::debug!("Finished stopping");
+        log::trace!("Finished stopping");
         Ok(())
     }
 
@@ -971,10 +1047,6 @@ impl TargetOutputDevice for SteamDeckDevice {
             self.config = config;
             self.config_rx = None;
         }
-
-        // Increment the frame
-        let frame = self.state.frame.to_primitive();
-        self.state.frame = Integer::from_primitive(frame.wrapping_add(1));
 
         // Read from the device
         let xfer = {

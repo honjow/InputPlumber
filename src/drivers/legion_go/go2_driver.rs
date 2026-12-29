@@ -1,11 +1,9 @@
-use std::collections::HashSet;
 use std::{error::Error, ffi::CString};
 
 use hidapi::HidDevice;
 use packed_struct::PackedStruct;
 
-use crate::drivers::legion_go::HID_LENOVO_GO_FILTER;
-use crate::input::capability::{Capability, Source};
+use crate::drivers::legion_go::{default_event_filter, hid_lenovo_go_filter};
 use crate::udev::device::UdevDevice;
 
 use super::{
@@ -13,9 +11,8 @@ use super::{
         AxisEvent, BinaryInput, Event, GamepadButtonEvent, ImuAxisInput, JoyAxisInput,
         MouseWheelInput, TriggerEvent, TriggerInput,
     },
-    hid_report::{GamepadMode, XInputDataReport},
-    DEFAULT_EVENT_FILTER, GAMEPAD_TIMEOUT, GO2_PIDS, GP_IID, VID, XINPUT_COMMAND_ID, XINPUT_DATA,
-    XINPUT_PACKET_SIZE,
+    hid_report::{ConnectedState, GamepadMode, XInputDataReport},
+    GO2_PIDS, GP_IID, TIMEOUT, VID, XINPUT_COMMAND_ID, XINPUT_DATA, XINPUT_PACKET_SIZE,
 };
 
 /// Legion Go hardware generation
@@ -46,7 +43,7 @@ pub struct Driver {
     /// Udev device instance
     udev_device: UdevDevice,
     /// List of events that should not be generated
-    filtered_events: HashSet<Capability>,
+    filtered_events: Vec<Event>,
     /// State for the internal gamepad controller
     state: Option<XInputDataReport>,
     /// Hardware generation of this device
@@ -77,37 +74,37 @@ impl Driver {
         })
     }
 
-    //TODO: Using InputPlumber Capability enum prevents this driver from having the ability to be
-    //a standalone crate. When this driver is eventually separated, refactor the Event type to
-    //follow the pattern DeviceEvent(Event, Value) and create a match table for
-    //Capability->Event/Event->Capability in the SourceDriver implementation.
-    pub fn update_filtered_events(&mut self, events: HashSet<Capability>) {
+    pub fn update_filtered_events(&mut self, events: Vec<Event>) {
         self.filtered_events = events;
+    }
+
+    fn emit_filtered(filtered: &[Event], events: &mut Vec<Event>, event: Event) {
+        if !filtered.iter().any(|f| f.variant_eq(&event)) {
+            events.push(event);
+        }
     }
 
     pub fn gen(&self) -> LegionGoGen {
         self.gen
     }
 
-    pub fn get_default_event_filter(
-        &self,
-    ) -> Result<HashSet<Capability>, Box<dyn Error + Send + Sync>> {
+    pub fn get_default_event_filter(&self) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
         let device = self.udev_device.get_device()?;
         let Some(parent) = device.parent() else {
-            return Ok(HashSet::from(DEFAULT_EVENT_FILTER));
+            return Ok(default_event_filter());
         };
 
         let Some(driver) = parent.driver() else {
-            return Ok(HashSet::from(DEFAULT_EVENT_FILTER));
+            return Ok(default_event_filter());
         };
 
         let Some(driver) = driver.to_str() else {
-            return Ok(HashSet::from(DEFAULT_EVENT_FILTER));
+            return Ok(default_event_filter());
         };
 
         let filtered_events = match driver {
-            "hid-lenovo-go" => HashSet::from(HID_LENOVO_GO_FILTER),
-            _ => HashSet::from(DEFAULT_EVENT_FILTER),
+            "hid-lenovo-go" => hid_lenovo_go_filter(),
+            _ => default_event_filter(),
         };
 
         Ok(filtered_events)
@@ -117,9 +114,7 @@ impl Driver {
     pub fn poll(&mut self) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
         // Read data from the device into a buffer
         let mut buf = [0; XINPUT_PACKET_SIZE];
-        let bytes_read = self
-            .hid_device
-            .read_timeout(&mut buf[..], GAMEPAD_TIMEOUT)?;
+        let bytes_read = self.hid_device.read_timeout(&mut buf[..], TIMEOUT)?;
 
         if bytes_read > XINPUT_PACKET_SIZE {
             return Err("Invalid packet size for X-Input Data.".into());
@@ -188,6 +183,75 @@ impl Driver {
         old_state
     }
 
+    /// One handle's raw accelerometer axes, sign-corrected so both handles agree.
+    fn get_accel_raw(state: &XInputDataReport, right: bool) -> (i32, i32, i32) {
+        let (x, y, z) = if right {
+            (
+                state.right_accel_x,
+                state.right_accel_y,
+                state.right_accel_z,
+            )
+        } else {
+            (state.left_accel_x, state.left_accel_y, state.left_accel_z)
+        };
+        let z: i32 = if right { i32::from(z) } else { -i32::from(z) };
+
+        (-i32::from(x), -i32::from(y), z)
+    }
+
+    /// One handle's raw gyroscope axes, sign-corrected so both handles agree.
+    fn get_gyro_raw(gen: LegionGoGen, state: &XInputDataReport, right: bool) -> (i32, i32, i32) {
+        let (x, y, z) = if right {
+            (state.right_gyro_x, state.right_gyro_y, state.right_gyro_z)
+        } else {
+            (state.left_gyro_x, state.left_gyro_y, state.left_gyro_z)
+        };
+        let z_sign: i32 = match (gen, right) {
+            (LegionGoGen::Gen2, _) => -1,
+            (LegionGoGen::Gen1, true) => -1,
+            (LegionGoGen::Gen1, false) => 1,
+        };
+
+        (-i32::from(x), -i32::from(y), z_sign * i32::from(z))
+    }
+
+    /// Map accelerometer axes onto the pitch, roll and yaw of the report.
+    fn get_accel_corrected(axes: (i32, i32, i32)) -> ImuAxisInput {
+        let (x, y, z) = axes;
+        let (pitch, roll, yaw) = (x, -z, y);
+
+        ImuAxisInput {
+            pitch: pitch as i16,
+            roll: roll as i16,
+            yaw: yaw as i16,
+        }
+    }
+
+    /// Map gyroscope axes onto the pitch, roll and yaw of the report.
+    fn get_gyro_corrected(axes: (i32, i32, i32)) -> ImuAxisInput {
+        let (x, y, z) = axes;
+
+        ImuAxisInput {
+            pitch: x as i16,
+            roll: z as i16,
+            yaw: y as i16,
+        }
+    }
+
+    /// Average the handles that report attached, so a detached half cannot halve it.
+    fn average_attached(handles: &[(i32, i32, i32)]) -> Option<(i32, i32, i32)> {
+        if handles.is_empty() {
+            return None;
+        }
+
+        let count = handles.len() as i32;
+        let x = handles.iter().map(|handle| handle.0).sum::<i32>() / count;
+        let y = handles.iter().map(|handle| handle.1).sum::<i32>() / count;
+        let z = handles.iter().map(|handle| handle.2).sum::<i32>() / count;
+
+        Some((x, y, z))
+    }
+
     /// Translate the state into individual events
     fn translate_xinput(&mut self, old_state: Option<XInputDataReport>) -> Vec<Event> {
         Self::translate_xinput_state(self.state, old_state, &self.filtered_events, self.gen)
@@ -197,7 +261,7 @@ impl Driver {
     fn translate_xinput_state(
         state: Option<XInputDataReport>,
         old_state: Option<XInputDataReport>,
-        filtered_events: &HashSet<Capability>,
+        filtered_events: &[Event],
         gen: LegionGoGen,
     ) -> Vec<Event> {
         let mut events = Vec::new();
@@ -218,210 +282,286 @@ impl Driver {
             if state.gamepad_mode == GamepadMode::Fps {
                 //log::debug!("In FPS Mode, rejecting gamepad input.");
                 if state.legion != old_state.legion {
-                    events.push(Event::GamepadButton(GamepadButtonEvent::Legion(
-                        BinaryInput {
+                    Self::emit_filtered(
+                        filtered_events,
+                        &mut events,
+                        Event::GamepadButton(GamepadButtonEvent::Legion(BinaryInput {
                             pressed: state.legion,
-                        },
-                    )));
+                        })),
+                    );
                 }
                 if state.quick_access != old_state.quick_access {
-                    events.push(Event::GamepadButton(GamepadButtonEvent::QuickAccess(
-                        BinaryInput {
+                    Self::emit_filtered(
+                        filtered_events,
+                        &mut events,
+                        Event::GamepadButton(GamepadButtonEvent::QuickAccess(BinaryInput {
                             pressed: state.quick_access,
-                        },
-                    )));
+                        })),
+                    );
                 }
                 return events;
             }
 
             // Binary Events
             if state.a != old_state.a {
-                events.push(Event::GamepadButton(GamepadButtonEvent::A(BinaryInput {
-                    pressed: state.a,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::A(BinaryInput { pressed: state.a })),
+                );
             }
             if state.b != old_state.b {
-                events.push(Event::GamepadButton(GamepadButtonEvent::B(BinaryInput {
-                    pressed: state.b,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::B(BinaryInput { pressed: state.b })),
+                );
             }
             if state.x != old_state.x {
-                events.push(Event::GamepadButton(GamepadButtonEvent::X(BinaryInput {
-                    pressed: state.x,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::X(BinaryInput { pressed: state.x })),
+                );
             }
             if state.y != old_state.y {
-                events.push(Event::GamepadButton(GamepadButtonEvent::Y(BinaryInput {
-                    pressed: state.y,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::Y(BinaryInput { pressed: state.y })),
+                );
             }
             if state.menu != old_state.menu {
-                events.push(Event::GamepadButton(GamepadButtonEvent::Menu(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::Menu(BinaryInput {
                         pressed: state.menu,
-                    },
-                )));
+                    })),
+                );
             }
             if state.view != old_state.view {
-                events.push(Event::GamepadButton(GamepadButtonEvent::View(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::View(BinaryInput {
                         pressed: state.view,
-                    },
-                )));
+                    })),
+                );
             }
             if state.legion != old_state.legion {
-                events.push(Event::GamepadButton(GamepadButtonEvent::Legion(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::Legion(BinaryInput {
                         pressed: state.legion,
-                    },
-                )));
+                    })),
+                );
             }
             if state.quick_access != old_state.quick_access {
-                events.push(Event::GamepadButton(GamepadButtonEvent::QuickAccess(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::QuickAccess(BinaryInput {
                         pressed: state.quick_access,
-                    },
-                )));
+                    })),
+                );
             }
             if state.down != old_state.down {
-                events.push(Event::GamepadButton(GamepadButtonEvent::DPadDown(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::DPadDown(BinaryInput {
                         pressed: state.down,
-                    },
-                )));
+                    })),
+                );
             }
             if state.up != old_state.up {
-                events.push(Event::GamepadButton(GamepadButtonEvent::DPadUp(
-                    BinaryInput { pressed: state.up },
-                )));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::DPadUp(BinaryInput {
+                        pressed: state.up,
+                    })),
+                );
             }
             if state.left != old_state.left {
-                events.push(Event::GamepadButton(GamepadButtonEvent::DPadLeft(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::DPadLeft(BinaryInput {
                         pressed: state.left,
-                    },
-                )));
+                    })),
+                );
             }
             if state.right != old_state.right {
-                events.push(Event::GamepadButton(GamepadButtonEvent::DPadRight(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::DPadRight(BinaryInput {
                         pressed: state.right,
-                    },
-                )));
+                    })),
+                );
             }
             if state.lb != old_state.lb {
-                events.push(Event::GamepadButton(GamepadButtonEvent::LB(BinaryInput {
-                    pressed: state.lb,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::LB(BinaryInput { pressed: state.lb })),
+                );
             }
             if state.rb != old_state.rb {
-                events.push(Event::GamepadButton(GamepadButtonEvent::RB(BinaryInput {
-                    pressed: state.rb,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::RB(BinaryInput { pressed: state.rb })),
+                );
             }
             if state.d_trigger_l != old_state.d_trigger_l {
-                events.push(Event::GamepadButton(GamepadButtonEvent::DTriggerL(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::DTriggerL(BinaryInput {
                         pressed: state.d_trigger_l,
-                    },
-                )));
+                    })),
+                );
             }
             if state.d_trigger_r != old_state.d_trigger_r {
-                events.push(Event::GamepadButton(GamepadButtonEvent::DTriggerR(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::DTriggerR(BinaryInput {
                         pressed: state.d_trigger_r,
-                    },
-                )));
+                    })),
+                );
             }
             if state.m1 != old_state.m1 {
-                events.push(Event::GamepadButton(GamepadButtonEvent::M1(BinaryInput {
-                    pressed: state.m1,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::M1(BinaryInput { pressed: state.m1 })),
+                );
             }
             if state.m2 != old_state.m2 {
-                events.push(Event::GamepadButton(GamepadButtonEvent::M2(BinaryInput {
-                    pressed: state.m2,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::M2(BinaryInput { pressed: state.m2 })),
+                );
             }
             if state.m3 != old_state.m3 {
-                events.push(Event::GamepadButton(GamepadButtonEvent::M3(BinaryInput {
-                    pressed: state.m3,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::M3(BinaryInput { pressed: state.m3 })),
+                );
             }
             if state.y1 != old_state.y1 {
-                events.push(Event::GamepadButton(GamepadButtonEvent::Y1(BinaryInput {
-                    pressed: state.y1,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::Y1(BinaryInput { pressed: state.y1 })),
+                );
             }
             if state.y2 != old_state.y2 {
-                events.push(Event::GamepadButton(GamepadButtonEvent::Y2(BinaryInput {
-                    pressed: state.y2,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::Y2(BinaryInput { pressed: state.y2 })),
+                );
             }
             if state.y3 != old_state.y3 {
-                events.push(Event::GamepadButton(GamepadButtonEvent::Y3(BinaryInput {
-                    pressed: state.y3,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::Y3(BinaryInput { pressed: state.y3 })),
+                );
             }
             if state.mouse_click != old_state.mouse_click {
-                events.push(Event::GamepadButton(GamepadButtonEvent::MouseClick(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::MouseClick(BinaryInput {
                         pressed: state.mouse_click,
-                    },
-                )));
+                    })),
+                );
             }
             if state.show_desktop != old_state.show_desktop {
-                events.push(Event::GamepadButton(GamepadButtonEvent::ShowDesktop(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::ShowDesktop(BinaryInput {
                         pressed: state.show_desktop,
-                    },
-                )));
+                    })),
+                );
             }
             if state.alt_tab != old_state.alt_tab {
-                events.push(Event::GamepadButton(GamepadButtonEvent::AltTab(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::AltTab(BinaryInput {
                         pressed: state.alt_tab,
-                    },
-                )));
+                    })),
+                );
             }
             if state.thumb_l != old_state.thumb_l {
-                events.push(Event::GamepadButton(GamepadButtonEvent::ThumbL(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::ThumbL(BinaryInput {
                         pressed: state.thumb_l,
-                    },
-                )));
+                    })),
+                );
             }
             if state.thumb_r != old_state.thumb_r {
-                events.push(Event::GamepadButton(GamepadButtonEvent::ThumbR(
-                    BinaryInput {
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::GamepadButton(GamepadButtonEvent::ThumbR(BinaryInput {
                         pressed: state.thumb_r,
-                    },
-                )));
+                    })),
+                );
             }
 
             // Axis events
             if state.l_stick_x != old_state.l_stick_x || state.l_stick_y != old_state.l_stick_y {
-                events.push(Event::Axis(AxisEvent::LStick(JoyAxisInput {
-                    x: state.l_stick_x,
-                    y: state.l_stick_y,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Axis(AxisEvent::LStick(JoyAxisInput {
+                        x: state.l_stick_x,
+                        y: state.l_stick_y,
+                    })),
+                );
             }
             if state.r_stick_x != old_state.r_stick_x || state.r_stick_y != old_state.r_stick_y {
-                events.push(Event::Axis(AxisEvent::RStick(JoyAxisInput {
-                    x: state.r_stick_x,
-                    y: state.r_stick_y,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Axis(AxisEvent::RStick(JoyAxisInput {
+                        x: state.r_stick_x,
+                        y: state.r_stick_y,
+                    })),
+                );
             }
 
             if state.a_trigger_l != old_state.a_trigger_l {
-                events.push(Event::Trigger(TriggerEvent::ATriggerL(TriggerInput {
-                    value: state.a_trigger_l,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Trigger(TriggerEvent::ATriggerL(TriggerInput {
+                        value: state.a_trigger_l,
+                    })),
+                );
             }
             if state.a_trigger_r != old_state.a_trigger_r {
-                events.push(Event::Trigger(TriggerEvent::ATriggerR(TriggerInput {
-                    value: state.a_trigger_r,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Trigger(TriggerEvent::ATriggerR(TriggerInput {
+                        value: state.a_trigger_r,
+                    })),
+                );
             }
             if state.mouse_z != old_state.mouse_z {
                 log::trace!(
@@ -436,9 +576,11 @@ impl Driver {
                 };
 
                 log::trace!("Normalized scroll wheel value: {value}");
-                events.push(Event::Trigger(TriggerEvent::MouseWheel(MouseWheelInput {
-                    value,
-                })));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Trigger(TriggerEvent::MouseWheel(MouseWheelInput { value })),
+                );
             }
 
             // IMU Events
@@ -448,84 +590,105 @@ impl Driver {
                 log::trace!("Left controller connected state: {:?}", state.l_con_state);
                 log::trace!("Right controller connected state: {:?}", state.r_con_state);
             }
-            if !filtered_events.contains(&Capability::Accelerometer(Source::Left))
-                && (state.left_accel_x != old_state.left_accel_x
-                    || state.left_accel_y != old_state.left_accel_y
-                    || state.left_accel_z != old_state.left_accel_z)
+            let left_attached = state.l_con_state == ConnectedState::Attached;
+            let right_attached = state.r_con_state == ConnectedState::Attached;
+
+            if state.left_accel_x != old_state.left_accel_x
+                || state.left_accel_y != old_state.left_accel_y
+                || state.left_accel_z != old_state.left_accel_z
             {
-                events.push(Event::Axis(AxisEvent::LeftAccel(ImuAxisInput {
-                    pitch: -state.left_accel_x,
-                    roll: -state.left_accel_y,
-                    yaw: -state.left_accel_z,
-                })))
-            }
-            if !filtered_events.contains(&Capability::Accelerometer(Source::Right))
-                && (state.right_accel_x != old_state.right_accel_x
-                    || state.right_accel_y != old_state.right_accel_y
-                    || state.right_accel_z != old_state.right_accel_z)
-            {
-                events.push(Event::Axis(AxisEvent::RightAccel(ImuAxisInput {
-                    pitch: -state.right_accel_x,
-                    roll: -state.right_accel_y,
-                    yaw: state.right_accel_z,
-                })))
-            }
-            if !filtered_events.contains(&Capability::Accelerometer(Source::Center))
-                && (state.left_accel_x != old_state.left_accel_x
-                    || state.left_accel_y != old_state.left_accel_y
-                    || state.left_accel_z != old_state.left_accel_z
-                    || state.right_accel_x != old_state.right_accel_x
-                    || state.right_accel_y != old_state.right_accel_y
-                    || state.right_accel_z != old_state.right_accel_z)
-            {
-                events.push(Event::Axis(AxisEvent::MultiAccel(ImuAxisInput {
-                    pitch: -(state.left_accel_x + state.right_accel_x) / 2,
-                    roll: -(state.left_accel_y + state.right_accel_y) / 2,
-                    yaw: (-state.left_accel_z + state.right_accel_z) / 2,
-                })))
-            }
-            if !filtered_events.contains(&Capability::Gyroscope(Source::Left))
-                && (state.left_gyro_x != old_state.left_gyro_x
-                    || state.left_gyro_y != old_state.left_gyro_y
-                    || state.left_gyro_z != old_state.left_gyro_z)
-            {
-                events.push(Event::Axis(AxisEvent::LeftGyro(ImuAxisInput {
-                    pitch: -state.left_gyro_x,
-                    roll: -state.left_gyro_y,
-                    yaw: match gen {
-                        LegionGoGen::Gen2 => -state.left_gyro_z,
-                        LegionGoGen::Gen1 => state.left_gyro_z,
-                    },
-                })))
-            }
-            if !filtered_events.contains(&Capability::Gyroscope(Source::Right))
-                && (state.right_gyro_x != old_state.right_gyro_x
-                    || state.right_gyro_y != old_state.right_gyro_y
-                    || state.right_gyro_z != old_state.right_gyro_z)
-            {
-                events.push(Event::Axis(AxisEvent::RightGyro(ImuAxisInput {
-                    pitch: -state.right_gyro_x,
-                    roll: -state.right_gyro_y,
-                    yaw: -state.right_gyro_z,
-                })))
+                let value = Self::get_accel_corrected(Self::get_accel_raw(&state, false));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Axis(AxisEvent::LeftAccel(value)),
+                );
             }
 
-            if !filtered_events.contains(&Capability::Gyroscope(Source::Center))
-                && (state.left_gyro_x != old_state.left_gyro_x
-                    || state.left_gyro_y != old_state.left_gyro_y
-                    || state.left_gyro_z != old_state.left_gyro_z
-                    || state.right_gyro_x != old_state.right_gyro_x
-                    || state.right_gyro_y != old_state.right_gyro_y
-                    || state.right_gyro_z != old_state.right_gyro_z)
+            if state.right_accel_x != old_state.right_accel_x
+                || state.right_accel_y != old_state.right_accel_y
+                || state.right_accel_z != old_state.right_accel_z
             {
-                events.push(Event::Axis(AxisEvent::MultiGyro(ImuAxisInput {
-                    pitch: -(state.left_gyro_x + state.right_gyro_x) / 2,
-                    roll: -(state.left_gyro_y + state.right_gyro_y) / 2,
-                    yaw: match gen {
-                        LegionGoGen::Gen2 => -(state.left_gyro_z + state.right_gyro_z) / 2,
-                        LegionGoGen::Gen1 => (state.left_gyro_z - state.right_gyro_z) / 2,
-                    },
-                })))
+                let value = Self::get_accel_corrected(Self::get_accel_raw(&state, true));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Axis(AxisEvent::RightAccel(value)),
+                );
+            }
+
+            if state.left_accel_x != old_state.left_accel_x
+                || state.left_accel_y != old_state.left_accel_y
+                || state.left_accel_z != old_state.left_accel_z
+                || state.right_accel_x != old_state.right_accel_x
+                || state.right_accel_y != old_state.right_accel_y
+                || state.right_accel_z != old_state.right_accel_z
+            {
+                let mut handles = Vec::new();
+                if left_attached {
+                    handles.push(Self::get_accel_raw(&state, false));
+                }
+                if right_attached {
+                    handles.push(Self::get_accel_raw(&state, true));
+                }
+
+                if let Some(axes) = Self::average_attached(&handles) {
+                    let value = Self::get_accel_corrected(axes);
+                    Self::emit_filtered(
+                        filtered_events,
+                        &mut events,
+                        Event::Axis(AxisEvent::MultiAccel(value)),
+                    );
+                }
+            }
+
+            if state.left_gyro_x != old_state.left_gyro_x
+                || state.left_gyro_y != old_state.left_gyro_y
+                || state.left_gyro_z != old_state.left_gyro_z
+            {
+                let value = Self::get_gyro_corrected(Self::get_gyro_raw(gen, &state, false));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Axis(AxisEvent::LeftGyro(value)),
+                );
+            }
+
+            if state.right_gyro_x != old_state.right_gyro_x
+                || state.right_gyro_y != old_state.right_gyro_y
+                || state.right_gyro_z != old_state.right_gyro_z
+            {
+                let value = Self::get_gyro_corrected(Self::get_gyro_raw(gen, &state, true));
+                Self::emit_filtered(
+                    filtered_events,
+                    &mut events,
+                    Event::Axis(AxisEvent::RightGyro(value)),
+                );
+            }
+
+            if state.left_gyro_x != old_state.left_gyro_x
+                || state.left_gyro_y != old_state.left_gyro_y
+                || state.left_gyro_z != old_state.left_gyro_z
+                || state.right_gyro_x != old_state.right_gyro_x
+                || state.right_gyro_y != old_state.right_gyro_y
+                || state.right_gyro_z != old_state.right_gyro_z
+            {
+                let mut handles = Vec::new();
+                if left_attached {
+                    handles.push(Self::get_gyro_raw(gen, &state, false));
+                }
+                if right_attached {
+                    handles.push(Self::get_gyro_raw(gen, &state, true));
+                }
+
+                if let Some(axes) = Self::average_attached(&handles) {
+                    let value = Self::get_gyro_corrected(axes);
+                    Self::emit_filtered(
+                        filtered_events,
+                        &mut events,
+                        Event::Axis(AxisEvent::MultiGyro(value)),
+                    );
+                }
             }
         }
         events
@@ -540,6 +703,8 @@ mod imu_tests {
     fn go2_left_right_and_center_imu_signs() {
         let old = XInputDataReport::unpack(&[0; XINPUT_PACKET_SIZE]).unwrap();
         let mut state = old;
+        state.l_con_state = ConnectedState::Attached;
+        state.r_con_state = ConnectedState::Attached;
         state.left_accel_x = 100;
         state.left_accel_y = 200;
         state.left_accel_z = 300;
@@ -552,12 +717,7 @@ mod imu_tests {
         state.right_gyro_x = 40;
         state.right_gyro_y = 50;
         state.right_gyro_z = 60;
-        let events = Driver::translate_xinput_state(
-            Some(state),
-            Some(old),
-            &HashSet::new(),
-            LegionGoGen::Gen2,
-        );
+        let events = Driver::translate_xinput_state(Some(state), Some(old), &[], LegionGoGen::Gen2);
         let vectors: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -579,22 +739,15 @@ mod imu_tests {
         assert_eq!(
             vectors,
             vec![
-                ("left_accel", -100, -200, -300),
-                ("right_accel", -400, -500, 600),
-                ("center_accel", -250, -350, 150),
-                ("left_gyro", -10, -20, -30),
-                ("right_gyro", -40, -50, -60),
-                ("center_gyro", -25, -35, -45),
+                ("left_accel", -100, 300, -200),
+                ("right_accel", -400, -600, -500),
+                ("center_accel", -250, -150, -350),
+                ("left_gyro", -10, -30, -20),
+                ("right_gyro", -40, -60, -50),
+                ("center_gyro", -25, -45, -35),
             ]
         );
-        let filter = HashSet::from([
-            Capability::Accelerometer(Source::Left),
-            Capability::Accelerometer(Source::Right),
-            Capability::Accelerometer(Source::Center),
-            Capability::Gyroscope(Source::Left),
-            Capability::Gyroscope(Source::Right),
-            Capability::Gyroscope(Source::Center),
-        ]);
+        let filter = events.clone();
         assert!(
             Driver::translate_xinput_state(Some(state), Some(old), &filter, LegionGoGen::Gen2)
                 .is_empty()
@@ -605,20 +758,21 @@ mod imu_tests {
     fn shared_go_driver_keeps_generation_specific_left_gyro_yaw() {
         let old = XInputDataReport::unpack(&[0; XINPUT_PACKET_SIZE]).unwrap();
         let mut state = old;
+        state.l_con_state = ConnectedState::Attached;
+        state.r_con_state = ConnectedState::Attached;
         state.left_gyro_z = 30;
         state.right_gyro_z = 60;
         for (gen, expected) in [
             (LegionGoGen::Gen1, [30, -60, -15]),
             (LegionGoGen::Gen2, [-30, -60, -45]),
         ] {
-            let events =
-                Driver::translate_xinput_state(Some(state), Some(old), &HashSet::new(), gen);
+            let events = Driver::translate_xinput_state(Some(state), Some(old), &[], gen);
             let yaws: Vec<_> = events
                 .iter()
                 .filter_map(|event| match event {
                     Event::Axis(
                         AxisEvent::LeftGyro(v) | AxisEvent::RightGyro(v) | AxisEvent::MultiGyro(v),
-                    ) => Some(v.yaw),
+                    ) => Some(v.roll),
                     _ => None,
                 })
                 .collect();

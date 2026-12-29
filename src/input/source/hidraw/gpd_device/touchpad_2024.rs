@@ -1,9 +1,9 @@
-use std::{error::Error, fmt::Debug};
+use std::{collections::HashSet, error::Error, fmt::Debug};
 
 use crate::{
     drivers::gpd_device::{
-        event, touchpad_driver_2023::TouchpadDriver2023, TOUCHPAD_2023_PAD_FORCE_MAX,
-        TOUCHPAD_2023_X_MAX, TOUCHPAD_2023_Y_MAX,
+        event, touchpad_driver_2024::TouchpadDriver2024, TOUCHPAD_2024_PAD_FORCE_MAX,
+        TOUCHPAD_2024_X_MAX, TOUCHPAD_2024_Y_MAX,
     },
     input::{
         capability::{Capability, Gamepad, GamepadTrigger, Touch, TouchButton, Touchpad},
@@ -11,28 +11,37 @@ use crate::{
             native::NativeEvent,
             value::{normalize_unsigned_value, InputValue},
         },
-        source::{InputError, SourceInputDevice, SourceOutputDevice},
+        source::{EventCapability, InputError, SourceInputDevice, SourceOutputDevice},
     },
     udev::device::UdevDevice,
 };
 
-/// GPD Win Mini source device implementation
-pub struct GpdTouchpad2023 {
-    driver: TouchpadDriver2023,
+/// GPD Win Mini (2024+) source device implementation
+pub struct GpdTouchpad2024 {
+    driver: TouchpadDriver2024,
 }
 
-impl GpdTouchpad2023 {
+impl GpdTouchpad2024 {
     pub fn new(device_info: UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let driver = TouchpadDriver2023::new(device_info)?;
+        let driver = TouchpadDriver2024::new(device_info)?;
         Ok(Self { driver })
     }
 }
 
-impl SourceInputDevice for GpdTouchpad2023 {
+impl SourceInputDevice for GpdTouchpad2024 {
     fn poll(&mut self) -> Result<Vec<NativeEvent>, InputError> {
         let events = self.driver.poll()?;
         let native_events = translate_events(events);
         Ok(native_events)
+    }
+
+    fn update_event_filter(&mut self, events: HashSet<Capability>) -> Result<(), InputError> {
+        let filtered = events
+            .iter()
+            .filter_map(EventCapability::from_capability)
+            .collect();
+        self.driver.update_filtered_events(filtered);
+        Ok(())
     }
 
     fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
@@ -40,24 +49,24 @@ impl SourceInputDevice for GpdTouchpad2023 {
     }
 }
 
-impl SourceOutputDevice for GpdTouchpad2023 {}
+impl SourceOutputDevice for GpdTouchpad2024 {}
 
-impl Debug for GpdTouchpad2023 {
+impl Debug for GpdTouchpad2024 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpdWinMiniTouchpad").finish()
+        f.debug_struct("GpdWinMiniTouchpad2024").finish()
     }
 }
 
-/// Normalize the value to something between -1.0 and 1.0 based on the Deck's
-/// minimum and maximum axis ranges.
-fn normalize_axis_value(event: event::TouchAxisEvent) -> InputValue {
+/// Normalize the value to something between -1.0 and 1.0 based on the
+/// touchpad's minimum and maximum axis ranges.
+fn normalize_axis_value(event: &event::TouchAxisEvent) -> InputValue {
     let x = event.x;
     let y = event.y;
     log::trace!("Got axis to normalize: {x}, {y}");
-    let max = TOUCHPAD_2023_X_MAX;
+    let max = TOUCHPAD_2024_X_MAX;
     let x = normalize_unsigned_value(x as f64, max);
 
-    let max = TOUCHPAD_2023_Y_MAX;
+    let max = TOUCHPAD_2024_Y_MAX;
     let y = normalize_unsigned_value(y as f64, max);
 
     // If this is an UP event, don't override the position of X/Y
@@ -79,48 +88,42 @@ fn normalize_axis_value(event: event::TouchAxisEvent) -> InputValue {
 
 /// Normalize the trigger value to something between 0.0 and 1.0 based on the
 /// maximum axis ranges.
-fn normalize_trigger_value(event: event::TriggerEvent) -> InputValue {
+fn normalize_trigger_value(event: &event::TriggerEvent) -> InputValue {
     match event {
         event::TriggerEvent::PadForce(value) => InputValue::Float(normalize_unsigned_value(
             value.value as f64,
-            TOUCHPAD_2023_PAD_FORCE_MAX,
+            TOUCHPAD_2024_PAD_FORCE_MAX,
         )),
     }
 }
 
 /// Translate the given touchpad events into native events
 fn translate_events(events: Vec<event::Event>) -> Vec<NativeEvent> {
-    let mut translated = Vec::with_capacity(events.len());
-    for event in events.into_iter() {
-        translated.push(translate_event(event));
-    }
-    translated
+    events.into_iter().filter_map(translate_event).collect()
 }
 
 /// Translate the given touchpad event into a native event
-fn translate_event(event: event::Event) -> NativeEvent {
-    match event {
-        event::Event::TouchAxis(axis) => NativeEvent::new(
+fn translate_event(event: event::Event) -> Option<NativeEvent> {
+    // The touchpad axis and force trigger use per-model max values, so they
+    // are not covered by the shared to_value
+    if let event::Event::TouchAxis(axis) = event {
+        return Some(NativeEvent::new(
             Capability::Touchpad(Touchpad::RightPad(Touch::Motion)),
-            normalize_axis_value(axis),
-        ),
-        event::Event::TouchButton(button) => match button {
-            event::TouchButtonEvent::Left(value) => NativeEvent::new(
-                Capability::Touchpad(Touchpad::RightPad(Touch::Button(TouchButton::Press))),
-                InputValue::Bool(value.pressed),
-            ),
-        },
-        event::Event::Trigger(trigg) => match trigg.clone() {
-            event::TriggerEvent::PadForce(_) => NativeEvent::new(
-                Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTouchpadForce)),
-                normalize_trigger_value(trigg),
-            ),
-        },
-        _ => NativeEvent::new(Capability::NotImplemented, InputValue::None),
+            normalize_axis_value(&axis),
+        ));
     }
+    if let event::Event::Trigger(trigger) = event {
+        return Some(NativeEvent::new(
+            Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTouchpadForce)),
+            normalize_trigger_value(&trigger),
+        ));
+    }
+    let value = event.to_value()?;
+    Some(NativeEvent::new(event.to_capability(), value))
 }
 
-/// List of all input capabilities that the GPD Win Mini touchpad driver implements
+/// List of all input capabilities that the GPD Win Mini (2024+) touchpad
+/// driver implements
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTouchpadForce)),
     Capability::Touchpad(Touchpad::RightPad(Touch::Button(TouchButton::Press))),

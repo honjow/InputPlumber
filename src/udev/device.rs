@@ -620,8 +620,16 @@ impl UdevDevice {
         device.uniq()
     }
 
-    /// Return a unique identifier for the device based on the subsystem and
-    /// sysname. E.g. "evdev://event3", "hidraw://hidraw0"
+    /// Returns the HID enumeration id contained in the device syspath.
+    pub fn enumeration_id(&self) -> String {
+        for part in self.syspath.split('/') {
+            let p = part.as_bytes();
+            if p.len() == 19 && p[4] == b':' && p[9] == b':' && p[14] == b'.' {
+                return part.to_string();
+            }
+        }
+        String::new()
+    }
     pub fn get_id(&self) -> String {
         match self.subsystem().as_str() {
             "input" => {
@@ -791,8 +799,10 @@ impl Device {
         let match_rule = match subsystem.as_str() {
             "hidraw" => {
                 let name = self.name.clone();
+                // match by parent device name too to prevent killing our own output device
+                let device_name = self.get_parent_device_name()?;
                 Some(format!(
-                    r#"ACTION=="add|change", SUBSYSTEMS=="{subsystem}", KERNEL=="{name}""#
+                    r#"ACTION=="add|change", SUBSYSTEM=="{subsystem}", KERNEL=="{name}", KERNELS=="{device_name}""#
                 ))
             }
             "input" => {
@@ -802,7 +812,7 @@ impl Device {
                     let pid = self.get_product_id()?;
 
                     Some(format!(
-                        r#"ACTION=="add|change", SUBSYSTEMS=="{subsystem}", KERNELS=="{device_name}", ATTRS{{id/vendor}}=="{vid}", ATTRS{{id/product}}=="{pid}""#
+                        r#"ACTION=="add|change", SUBSYSTEM=="{subsystem}", KERNELS=="{device_name}", ATTRS{{id/vendor}}=="{vid}", ATTRS{{id/product}}=="{pid}""#
                     ))
                 };
                 rule_fn()

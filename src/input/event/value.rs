@@ -21,7 +21,7 @@ pub enum TranslationError {
 }
 
 /// InputValue represents different ways to represent a value from an input event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputValue {
     None,
     /// Bool values are typically used by button input.
@@ -128,11 +128,37 @@ pub fn denormalize_unsigned_value_u8(normal_value: f64, max: f64) -> u8 {
     (normal_value * max).round() as u8
 }
 
+/// Scale an acceleration vector down so that no axis leaves the range the report can carry.
+pub fn scale_accel_vector(
+    x: Option<f64>,
+    y: Option<f64>,
+    z: Option<f64>,
+    mps2_to_raw: f64,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let peak = [x, y, z]
+        .into_iter()
+        .flatten()
+        .map(|value| value.abs())
+        .fold(0.0_f64, f64::max);
+    let full_scale_mps2 = i16::MAX as f64 / mps2_to_raw;
+
+    if peak <= full_scale_mps2 {
+        return (x, y, z);
+    }
+
+    let scale = full_scale_mps2 / peak;
+    (
+        x.map(|value| value * scale),
+        y.map(|value| value * scale),
+        z.map(|value| value * scale),
+    )
+}
+
 /// Converts an accelerometer value from m/s² to a raw device count.
 pub fn denormalize_accel_value_i16(value_mps2: f64, mps2_to_raw: f64) -> i16 {
     let raw = (value_mps2 * mps2_to_raw).round();
     if raw.is_nan() || raw < i16::MIN as f64 || raw > i16::MAX as f64 {
-        log::warn!("Accelerometer value {value_mps2} m/s² is out of i16 range ({raw}), clamping");
+        log::warn!("Accelerometer value {value_mps2} m/s² was not scaled first ({raw})");
     }
     raw as i16
 }
@@ -904,13 +930,8 @@ impl InputValue {
                 if let Some(direction) = axis.direction.as_ref() {
                     // Get the button value
                     let button_value = match self {
-                        InputValue::Bool(v) => {
-                            if *v {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                        }
+                        InputValue::Bool(true) => 1.0,
+                        InputValue::Bool(false) => 0.0,
                         InputValue::Float(v) => *v,
                         _ => 0.0,
                     };
@@ -961,13 +982,8 @@ impl InputValue {
     /// Translate the button value into trigger value based on the given config
     fn translate_button_to_trigger(&self) -> InputValue {
         let button_value = match self {
-            InputValue::Bool(v) => {
-                if *v {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            InputValue::Bool(true) => 1.0,
+            InputValue::Bool(false) => 0.0,
             InputValue::Float(v) => *v,
             _ => 0.0,
         };
@@ -984,11 +1000,6 @@ impl InputValue {
                 // Get the threshold to consider the axis as 'pressed' or not
                 let threshold = axis.deadzone.unwrap_or(0.3);
                 if let Some(direction) = axis.direction.as_ref() {
-                    // TODO: Axis input is a special case where we need
-                    // to keep track of the state of the axis and only
-                    // emit events whenever the axis passes or falls
-                    // below the defined threshold
-
                     // Get the axis value
                     let (x, y) = match self {
                         InputValue::Vector2 { x, y } => (*x, *y),
@@ -996,59 +1007,24 @@ impl InputValue {
                         _ => (None, None),
                     };
 
-                    match direction.as_str() {
+                    // Events that don't include the axis for this direction
+                    // say nothing about whether it is pressed.
+                    let pressed = match direction.as_str() {
                         // Left should be a negative value
-                        "left" => {
-                            if let Some(x) = x {
-                                if x <= -threshold {
-                                    Ok(InputValue::Bool(true))
-                                } else {
-                                    Ok(InputValue::Bool(false))
-                                }
-                            } else {
-                                Ok(InputValue::Bool(false))
-                            }
-                        }
+                        "left" => x.map(|x| x <= -threshold),
                         // Right should be a positive value
-                        "right" => {
-                            if let Some(x) = x {
-                                if x >= threshold {
-                                    Ok(InputValue::Bool(true))
-                                } else {
-                                    Ok(InputValue::Bool(false))
-                                }
-                            } else {
-                                Ok(InputValue::Bool(false))
-                            }
-                        }
+                        "right" => x.map(|x| x >= threshold),
                         // Up should be a negative value
-                        "up" => {
-                            if let Some(y) = y {
-                                if y <= -threshold {
-                                    Ok(InputValue::Bool(true))
-                                } else {
-                                    Ok(InputValue::Bool(false))
-                                }
-                            } else {
-                                Ok(InputValue::Bool(false))
-                            }
-                        }
+                        "up" => y.map(|y| y <= -threshold),
                         // Down should be a positive value
-                        "down" => {
-                            if let Some(y) = y {
-                                if y >= threshold {
-                                    Ok(InputValue::Bool(true))
-                                } else {
-                                    Ok(InputValue::Bool(false))
-                                }
-                            } else {
-                                Ok(InputValue::Bool(false))
-                            }
+                        "down" => y.map(|y| y >= threshold),
+                        _ => {
+                            return Err(TranslationError::InvalidSourceConfig(format!(
+                                "Invalid axis direction: {direction}"
+                            )))
                         }
-                        _ => Err(TranslationError::InvalidSourceConfig(format!(
-                            "Invalid axis direction: {direction}"
-                        ))),
-                    }
+                    };
+                    Ok(pressed.map_or(InputValue::None, InputValue::Bool))
                 } else {
                     Err(TranslationError::InvalidSourceConfig(
                         "No axis direction defined to translate button to axis".to_string(),

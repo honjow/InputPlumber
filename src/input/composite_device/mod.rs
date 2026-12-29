@@ -12,11 +12,18 @@ use std::{
         BTreeSet, HashSet,
     },
     error::Error,
+    io,
+    path::Path,
+    time::Instant,
 };
 
 use evdev::InputEvent;
 use targets::CompositeDeviceTargets;
-use tokio::{sync::mpsc, task::JoinSet, time::Duration};
+use tokio::{
+    sync::mpsc,
+    task::JoinSet,
+    time::{sleep, Duration},
+};
 use zbus::{object_server::Interface, Connection};
 
 use crate::{
@@ -38,12 +45,12 @@ use crate::{
         output_capability::OutputCapability,
         output_event::UinputOutputEvent,
         source::{
-            evdev::EventDevice, hidraw::HidRawDevice, iio::IioDevice, led::LedDevice,
-            tty::TtyDevice, SourceDevice,
+            evdev::EventDevice, hidraw::DriverType, hidraw::HidRawDevice, iio::IioDevice,
+            led::LedDevice, tty::TtyDevice, SourceDevice,
         },
         target::TargetDeviceTypeId,
     },
-    udev::{hide_device, unhide_device, HideFlag},
+    udev::{remove_hide_rules, unhide_device},
 };
 
 use self::{client::CompositeDeviceClient, command::CompositeCommand};
@@ -90,6 +97,20 @@ pub enum InterceptMode {
 /// The minimum time permitted between DOWN and UP button events for
 /// userspace to see a valid input.
 const MIN_EVENT_TIME: Duration = Duration::from_millis(16);
+
+/// How long to keep trying to add a source device that another process is holding.
+const DEVICE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait between attempts to add a source device that is in use.
+const DEVICE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Returns true when the given error means another process has exclusive access to a device.
+fn is_device_in_use(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<io::Error>(),
+        Some(e) if e.kind() == io::ErrorKind::ResourceBusy
+    )
+}
 
 /// A [CompositeDevice] represents any number source input devices that
 /// can translate input to any target devices
@@ -148,9 +169,6 @@ pub struct CompositeDevice {
     source_devices: HashMap<String, SourceDeviceClient>,
     /// Source devices that this composite device will consume.
     source_devices_discovered: Vec<SourceDevice>,
-    /// Source devices that should be hidden before they are started. This
-    /// is a list of devnode paths to hide (e.g. ["/dev/input/event10", "/dev/hidraw1"])
-    source_devices_to_hide: Vec<(String, &'static [HideFlag])>,
     /// HashSet of source devices that are blocked from passing their input events to target
     /// events.
     source_devices_blocked: HashSet<String>,
@@ -167,6 +185,9 @@ pub struct CompositeDevice {
     persistent_id: Option<String>,
     /// Unique identifiers for running source devices. E.g. ["evdev://event0"]
     source_devices_used: Vec<String>,
+    /// When to stop retrying the addition of a source device that another process is holding.
+    /// E.g. {"evdev://event0": Instant}
+    source_device_retries: HashMap<String, Instant>,
     /// State of target devices attached to the composite device
     targets: CompositeDeviceTargets,
     /// Whether or not force feedback output events should be routed to
@@ -204,6 +225,7 @@ impl CompositeDevice {
         device_info: DeviceInfo,
         dbus_path: String,
         capability_map: Option<CapabilityMapConfig>,
+        driver_type: Option<DriverType>,
     ) -> Result<Self, Box<dyn Error>> {
         log::info!("Creating CompositeDevice with config: {}", config.name);
         let (tx, rx) = mpsc::channel(BUFFER_SIZE);
@@ -239,13 +261,13 @@ impl CompositeDevice {
             manager: manager.clone(),
             source_devices: HashMap::new(),
             source_devices_discovered: Vec::new(),
-            source_devices_to_hide: Vec::new(),
             source_devices_blocked: HashSet::new(),
             source_device_paths: Vec::new(),
             source_device_tasks: JoinSet::new(),
             source_device_persistent_ids: HashMap::new(),
             persistent_id: None,
             source_devices_used: Vec::new(),
+            source_device_retries: HashMap::new(),
             targets,
             ff_enabled: true,
             ff_effect_ids: (0..64).collect(),
@@ -296,7 +318,7 @@ impl CompositeDevice {
             }
         }
 
-        if let Err(e) = device.add_source_device(device_info) {
+        if let Err(e) = device.add_source_device(device_info, driver_type) {
             return Err(e.to_string().into());
         }
 
@@ -405,9 +427,9 @@ impl CompositeDevice {
                             log::error!("Failed to send dbus device paths: {:?}", e);
                         }
                     }
-                    CompositeCommand::SourceDeviceAdded(device) => {
+                    CompositeCommand::SourceDeviceAdded(device, driver_type) => {
                         let id = device.get_id();
-                        if let Err(e) = self.on_source_device_added(device).await {
+                        if let Err(e) = self.on_source_device_added(device, driver_type).await {
                             log::error!("Failed to add source device: {e:?}");
                             // Notify the manager so it can free the config entry
                             // this source device was holding
@@ -735,15 +757,6 @@ impl CompositeDevice {
     /// Start and run the source devices that this composite device will
     /// consume.
     async fn run_source_devices(&mut self) -> Result<(), Box<dyn Error>> {
-        // Hide the device if specified
-        for (source_path, flags) in self.source_devices_to_hide.drain(..) {
-            log::debug!("Hiding device: {}", source_path);
-            if let Err(e) = hide_device(source_path.as_str(), flags).await {
-                log::warn!("Failed to hide device '{source_path}': {e:?}");
-            }
-            log::debug!("Finished hiding device: {source_path}");
-        }
-
         log::debug!("Starting new source devices");
         // Start listening for events from all source devices
         let sources = self.source_devices_discovered.drain(..);
@@ -991,29 +1004,27 @@ impl CompositeDevice {
 
     /// Translate and write the given event to the appropriate target devices
     async fn handle_event(&mut self, event: NativeEvent) -> Result<(), Box<dyn Error>> {
-        // Check if we need to reverse the event list.
-        let is_pressed = event.pressed();
-        // Check if this is is a single event or multiple events.
-        let mut is_chord = false;
+        let source_pressed = event.pressed();
         // Track the delay for chord events.
         let mut sleep_time = 0;
 
         // Translate the event using the device profile.
-        let mut events = if self.device_profile.is_some() {
-            self.translate_event(&event)
-                .await?
+        let (mut events, is_chord) = if self.device_profile.is_some() {
+            let (events, is_chord) = self.translate_event(&event).await?;
+            let events: Vec<NativeEvent> = events
                 .into_iter()
                 .filter_map(|event| self.filter_event(event))
-                .collect()
+                .collect();
+            let is_chord = is_chord && events.len() > 1;
+            (events, is_chord)
         } else {
-            vec![event]
+            (vec![event], false)
         };
 
         // Check if we need to reverse the event list.
-        if events.len() > 1 {
+        if is_chord {
             //log::trace!("Got chord: {events:?}");
-            is_chord = true;
-            if !is_pressed {
+            if !source_pressed {
                 events = events.into_iter().rev().collect();
                 // To support on_release events, we need to sleep past the time it takes to emit
                 // the down events.
@@ -1026,6 +1037,9 @@ impl CompositeDevice {
 
         for event in events {
             let cap = event.as_capability();
+            // A translated event can be a release even if the source event
+            // is pressed, such as an axis returning to center.
+            let is_pressed = event.pressed();
 
             // Track what is currently active so we can ignore extra events.
             match cap {
@@ -1130,12 +1144,7 @@ impl CompositeDevice {
         };
         let target_cap = event.as_capability();
         // Handle only button presses
-        if !matches!(
-            target_cap,
-            Capability::Gamepad(Gamepad::Button(_))
-                | Capability::Keyboard(_)
-                | Capability::Mouse(Mouse::Button(_))
-        ) {
+        if !target_cap.is_button() {
             return Some(event);
         }
         let pressed = event.pressed();
@@ -1379,8 +1388,11 @@ impl CompositeDevice {
         }
         self.intercept_mode = mode;
 
-        // Nothing else is required when turning off input interception.
+        // If input interception is being turned off, clear the DBus
+        // state to prevent the release of held buttons being sent
+        // to other targets.
         if mode == InterceptMode::None || mode == InterceptMode::Pass {
+            self.targets.clear_dbus_state().await;
             return;
         }
 
@@ -1664,33 +1676,40 @@ impl CompositeDevice {
     }
 
     /// Translates the given event into a Vec of events based on the currently loaded
-    /// [DeviceProfile]
+    /// [DeviceProfile]. Also returns true if a single mapping produced multiple
+    /// events that should be emitted as a chord.
     async fn translate_event(
         &self,
         event: &NativeEvent,
-    ) -> Result<Vec<NativeEvent>, Box<dyn Error>> {
+    ) -> Result<(Vec<NativeEvent>, bool), Box<dyn Error>> {
         // Lookup the profile mapping associated with this event capability. If
         // none is found, return the original un-translated event.
         let source_cap = event.as_capability();
+        let is_axis = matches!(source_cap, Capability::Gamepad(Gamepad::Axis(_)));
         if let Some(mappings) = profile_mappings(&self.device_profile_config_map, &source_cap) {
-            // Find which mappings in the device profile matches this source event
-            let matched_mappings = mappings
-                .iter()
-                .filter(|mapping| mapping.source_matches_properties(event));
-
             let mut events = Vec::new();
-            // Based on all found mappings, translate the event
-            for mapping in matched_mappings {
-                log::trace!(
-                    "Found translation for event {:?} in profile mapping: {}",
-                    source_cap,
-                    mapping.name
-                );
+            let mut is_chord = false;
+            for mapping in mappings.iter() {
+                let mapping_start = events.len();
+                let matches = mapping.source_matches_properties(event);
+                if matches {
+                    log::trace!(
+                        "Found translation for event {:?} in profile mapping: {}",
+                        source_cap,
+                        mapping.name
+                    );
+                }
 
                 // Translate the event into the defined target event(s)
                 for target_event in mapping.target_events.iter() {
                     // TODO: We can cache this conversion for faster translation
                     let target_cap: Capability = target_event.clone().into();
+                    // Buttons mapped to an axis direction must be released when
+                    // the axis crosses to the other side of center.
+                    let is_axis_button = is_axis && target_cap.is_button();
+                    if !matches && !is_axis_button {
+                        continue;
+                    }
                     let result = event.get_value().translate(
                         &source_cap,
                         &mapping.source_event,
@@ -1753,20 +1772,43 @@ impl CompositeDevice {
                     let event = NativeEvent::new_translated(source_cap.clone(), target_cap, value);
                     events.push(event);
                 }
+                is_chord |= events.len() - mapping_start > 1;
             }
-            return Ok(events);
+
+            // When several axis directions map to the same button, a release
+            // from one direction must not cancel a press from another.
+            if is_axis {
+                let pressed: Vec<Capability> = events
+                    .iter()
+                    .filter(|event| event.pressed())
+                    .map(|event| event.as_capability())
+                    .collect();
+                events.retain(|event| event.pressed() || !pressed.contains(&event.as_capability()));
+            }
+            return Ok((events, is_chord));
         }
 
         log::trace!("No translation mapping found for event: {:?}", source_cap);
-        Ok(vec![event.clone()])
+        Ok((vec![event.clone()], false))
     }
 
     /// Executed whenever a source device is added to this [CompositeDevice].
-    async fn on_source_device_added(&mut self, device: DeviceInfo) -> Result<(), Box<dyn Error>> {
-        if let Err(e) = self.add_source_device(device) {
+    async fn on_source_device_added(
+        &mut self,
+        device: DeviceInfo,
+        driver_type: Option<DriverType>,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Err(e) = self.add_source_device(device.clone(), driver_type.clone()) {
+            // A process that opened the device before it was hidden keeps using it until it
+            // notices the node is gone. Waiting gets the device back, whereas giving up needs a
+            // daemon restart.
+            if is_device_in_use(&*e) && self.schedule_source_device_retry(&device, driver_type) {
+                return Ok(());
+            }
             log::error!("add_source_device failed: {:?}", e);
             return Err(e.to_string().into());
         }
+        self.source_device_retries.remove(&device.get_id());
         self.run_source_devices().await?;
 
         // Signal to DBus that source devices have changed
@@ -1779,10 +1821,69 @@ impl CompositeDevice {
         Ok(())
     }
 
+    /// Asks the composite device to add the given source device again at a later time. Returns
+    /// false once the attempts are used up so the caller can report the failure.
+    fn schedule_source_device_retry(
+        &mut self,
+        device: &DeviceInfo,
+        driver_type: Option<DriverType>,
+    ) -> bool {
+        // A suspended composite device stops its source devices and adds them again on resume.
+        if !self.targets.get_suspended_devices().is_empty() {
+            return false;
+        }
+
+        let id = device.get_id();
+        let now = Instant::now();
+        if let Some(deadline) = self.source_device_retries.get(&id) {
+            if now >= *deadline {
+                self.source_device_retries.remove(&id);
+                log::error!(
+                    "Giving up on {id}, another process used it for {DEVICE_RETRY_TIMEOUT:?}"
+                );
+                return false;
+            }
+            log::trace!("Waiting for another process to let go of {id}");
+        } else {
+            log::warn!("Another process is using {id}, adding it again in {DEVICE_RETRY_DELAY:?}");
+            self.source_device_retries
+                .insert(id, now + DEVICE_RETRY_TIMEOUT);
+        }
+
+        let client = self.client();
+        let device = device.clone();
+        tokio::spawn(async move {
+            sleep(DEVICE_RETRY_DELAY).await;
+            if let Err(e) = client.add_source_device(device, driver_type).await {
+                log::debug!("Failed to add the source device again: {e:?}");
+            }
+        });
+        true
+    }
+
     /// Executed whenever a source device is removed from this [CompositeDevice]
     async fn on_source_device_removed(&mut self, device: DeviceInfo) -> Result<(), Box<dyn Error>> {
         let path = device.path();
         let id = device.get_id();
+
+        // A source task may have already removed this device.
+        if !self.source_devices_used.contains(&id) {
+            log::trace!("Source device {id} was already removed");
+            return Ok(());
+        }
+
+        // Blocked sources never observe their device dying.
+        if let Some(source) = self.source_devices.get(&id) {
+            if let Err(e) = source.stop().await {
+                log::debug!("Failed to stop source device {id}: {e:?}");
+            }
+        }
+        self.source_devices.remove(&id);
+
+        // The device node is gone, so drop its hide rules
+        if let Some(name) = Path::new(&path).file_name() {
+            remove_hide_rules(&name.to_string_lossy());
+        }
 
         // Remove any ffb effects this device registered
         let mut freed_effect_ids = Vec::new();
@@ -1893,6 +1994,7 @@ impl CompositeDevice {
     fn add_source_device(
         &mut self,
         device: DeviceInfo,
+        driver_type: Option<DriverType>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         // Check to see if this source device should be blocked.
         let mut is_blocked = false;
@@ -1909,34 +2011,6 @@ impl CompositeDevice {
             DeviceInfo::Udev(device) => {
                 let subsystem = device.subsystem();
 
-                // Hide the device if specified
-                let should_passthru = source_config
-                    .as_ref()
-                    .and_then(|c| c.passthrough)
-                    .unwrap_or(false);
-                let should_hide =
-                    !should_passthru && subsystem.as_str() != "iio" && subsystem.as_str() != "tty";
-                if should_hide {
-                    let source_path = device.devnode();
-                    // The device should be hidden if either the udev device has
-                    // the appropriate property set OR if inputplumber was run
-                    // with the appropriate environment variable.
-                    let hide_from_root = if let Ok(value) = std::env::var("HIDE_DEVICES_FROM_ROOT")
-                    {
-                        value.as_str() == "1" || value.as_str() == "true"
-                    } else if let Some(value) = device.get_property("HIDE_DEVICES_FROM_ROOT") {
-                        value.as_str() == "1" || value.as_str() == "true"
-                    } else {
-                        false
-                    };
-                    let flags: &[HideFlag] = if hide_from_root {
-                        &[HideFlag::ChangePermissions, HideFlag::MoveSourceDevice]
-                    } else {
-                        &[HideFlag::ChangePermissions]
-                    };
-                    self.source_devices_to_hide.push((source_path, flags));
-                }
-
                 match subsystem.as_str() {
                     "input" => {
                         log::debug!("Adding EVDEV source device: {:?}", device.name());
@@ -1949,8 +2023,14 @@ impl CompositeDevice {
                     }
                     "hidraw" => {
                         log::debug!("Adding HIDRAW source device: {:?}", device.name());
-                        let device =
-                            HidRawDevice::new(device, self.client(), source_config.clone())?;
+                        let driver_type = driver_type
+                            .ok_or("No resolved hidraw driver for source device".to_string())?;
+                        let device = HidRawDevice::new(
+                            device,
+                            self.client(),
+                            source_config.clone(),
+                            driver_type,
+                        )?;
                         SourceDevice::HidRaw(device)
                     }
                     "iio" => {
@@ -2216,7 +2296,8 @@ impl CompositeDevice {
                 self.active_inputs.remove(index);
             }
 
-            let target_event = NativeEvent::new(cap.clone(), event.get_value());
+            let target_event =
+                NativeEvent::new(self.intercept_mode_target_cap.clone(), event.get_value());
             log::trace!("Release event: {target_event:?}");
             self.write_chord_events(vec![target_event]).await?;
 

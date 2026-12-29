@@ -40,7 +40,6 @@ source_devices:
       vendor_id: "1ee9"
       product_id: "1590"
       handler: event*
-    capability_map_id: zone1
     events:
       exclude:
         - "*"
@@ -74,8 +73,8 @@ source_devices:
       imu:
         mount_matrix:
           x: [0, -1, 0]
-          y: [0, 0, 1]
-          z: [-1, 0, 0]
+          y: [-1, 0, 0]
+          z: [0, 0, -1]
 
   #RGB
   - group: led
@@ -99,3 +98,6 @@ target_devices:
   - xbox-elite
   - mouse
   - keyboard
+
+# The ID of a device event mapping in the 'event_maps' folder
+capability_map_id: zone_buttons

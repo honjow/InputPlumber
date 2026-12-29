@@ -5,7 +5,8 @@ use ::evdev::{FFEffectData, InputEvent};
 use crate::drivers::{
     dualsense::hid_report::SetStatePackedOutputData,
     steam_deck::hid_report::{
-        PackedHapticPulseReport, PackedHapticReport, PackedRumbleReport, PadSide,
+        PackedTriggerHapticPulse, PackedTriggerRepeatedHapticPulse, PackedTriggerVibration,
+        PackedTriggerVibrationExtended, PadSide, TriggerSide,
     },
 };
 
@@ -17,9 +18,10 @@ pub enum OutputEvent {
     Evdev(InputEvent),
     Uinput(UinputOutputEvent),
     DualSense(SetStatePackedOutputData),
-    SteamDeckHaptics(PackedHapticReport),
-    SteamDeckHapticPulse(PackedHapticPulseReport),
-    SteamDeckRumble(PackedRumbleReport),
+    TriggerHapticPulse(PackedTriggerHapticPulse),
+    TriggerRepeatedHapticPulse(PackedTriggerRepeatedHapticPulse),
+    TriggerVibration(PackedTriggerVibration),
+    TriggerVibrationExtended(PackedTriggerVibrationExtended),
     GenericRumble {
         weak_magnitude: u16,
         strong_magnitude: u16,
@@ -67,8 +69,8 @@ impl OutputEvent {
                     vec![OutputCapability::NotImplemented]
                 }
             }
-            OutputEvent::SteamDeckHaptics(packed_haptic_report) => {
-                match packed_haptic_report.side {
+            OutputEvent::TriggerHapticPulse(packed_trigger_haptic_pulse) => {
+                match packed_trigger_haptic_pulse.side {
                     PadSide::Left => vec![OutputCapability::Haptics(Haptic::TrackpadLeft)],
                     PadSide::Right => vec![OutputCapability::Haptics(Haptic::TrackpadRight)],
                     PadSide::Both => vec![
@@ -77,15 +79,20 @@ impl OutputEvent {
                     ],
                 }
             }
-            OutputEvent::SteamDeckHapticPulse(report) => match report.side {
-                PadSide::Left => vec![OutputCapability::Haptics(Haptic::TrackpadLeft)],
-                PadSide::Right => vec![OutputCapability::Haptics(Haptic::TrackpadRight)],
-                PadSide::Both => vec![
+            OutputEvent::TriggerRepeatedHapticPulse(report) => match report.side {
+                TriggerSide::Left => vec![OutputCapability::Haptics(Haptic::TrackpadLeft)],
+                TriggerSide::Right => vec![OutputCapability::Haptics(Haptic::TrackpadRight)],
+                TriggerSide::Both => vec![
                     OutputCapability::Haptics(Haptic::TrackpadLeft),
                     OutputCapability::Haptics(Haptic::TrackpadRight),
                 ],
             },
-            OutputEvent::SteamDeckRumble(_) => vec![OutputCapability::ForceFeedback],
+            OutputEvent::TriggerVibration(_) => vec![OutputCapability::ForceFeedback],
+            OutputEvent::TriggerVibrationExtended(_) => vec![
+                OutputCapability::ForceFeedback,
+                OutputCapability::Haptics(Haptic::TrackpadLeft),
+                OutputCapability::Haptics(Haptic::TrackpadRight),
+            ],
             OutputEvent::GenericRumble { .. } => vec![OutputCapability::ForceFeedback],
         }
     }
@@ -99,9 +106,10 @@ impl OutputEvent {
             ),
             OutputEvent::Uinput(_) => true,
             OutputEvent::DualSense(report) => report.use_rumble_not_haptics,
-            OutputEvent::SteamDeckHaptics(_) => true,
-            OutputEvent::SteamDeckHapticPulse(_) => true,
-            OutputEvent::SteamDeckRumble(_) => true,
+            OutputEvent::TriggerHapticPulse(_) => true,
+            OutputEvent::TriggerRepeatedHapticPulse(_) => true,
+            OutputEvent::TriggerVibration(_) => true,
+            OutputEvent::TriggerVibrationExtended(_) => true,
             OutputEvent::GenericRumble { .. } => true,
         }
     }

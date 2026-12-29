@@ -1,9 +1,10 @@
 use crate::{
     config,
-    drivers::iio_imu::{self, info::MountMatrix},
+    drivers::iio_imu::{self, event, info::MountMatrix},
     input::{
         capability::{Capability, Source},
         event::{native::NativeEvent, value::InputValue},
+        source::EventCapability,
     },
 };
 
@@ -76,149 +77,44 @@ fn to_mount_matrix(matrix: &config::MountMatrix) -> MountMatrix {
     }
 }
 
-/// Translate the given driver events into native events, applying the given
-/// per-group scale corrections to the kernel-reported scale.
-pub(super) fn translate_events(
-    events: Vec<iio_imu::event::Event>,
-    accel_correction: f64,
-    gyro_correction: f64,
-) -> Vec<NativeEvent> {
-    events
-        .into_iter()
-        .map(|event| translate_event(event, accel_correction, gyro_correction))
-        .collect()
+/// Translate the given driver events into native events
+pub(super) fn translate_events(events: Vec<iio_imu::event::Event>) -> Vec<NativeEvent> {
+    events.into_iter().filter_map(translate_event).collect()
 }
 
-fn translate_event(
-    event: iio_imu::event::Event,
-    accel_correction: f64,
-    gyro_correction: f64,
-) -> NativeEvent {
-    let (cap, data, correction) = match event {
-        iio_imu::event::Event::Accelerometer(data) => (
-            Capability::Accelerometer(Source::Center),
-            data,
-            accel_correction,
-        ),
-        iio_imu::event::Event::Gyroscope(data) => {
-            (Capability::Gyroscope(Source::Center), data, gyro_correction)
+fn translate_event(event: iio_imu::event::Event) -> Option<NativeEvent> {
+    let value = event.to_value()?;
+    Some(NativeEvent::new(event.to_capability(), value))
+}
+
+impl EventCapability for event::Event {
+    fn to_capability(&self) -> Capability {
+        match self {
+            event::Event::Accelerometer(_) => Capability::Accelerometer(Source::Center),
+            event::Event::Gyroscope(_) => Capability::Gyroscope(Source::Center),
         }
-    };
-    NativeEvent::new(
-        cap,
-        InputValue::Vector3 {
-            x: Some(data.roll * data.scale * correction),
-            y: Some(data.pitch * data.scale * correction),
-            z: Some(data.yaw * data.scale * correction),
-        },
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::drivers::iio_imu::event::{AxisData, Event};
-
-    #[test]
-    fn new_imu_settings_override_legacy_without_losing_sysfs_policy() {
-        let config: config::SourceDevice = serde_yaml::from_str(
-            r#"
-group: imu
-iio:
-  name: accel_3d
-  use_buffer: false
-  sample_rate: 50.0
-  mount_matrix:
-    x: [1, 0, 0]
-    y: [0, 1, 0]
-    z: [0, 0, 1]
-config:
-  imu:
-    sample_rate: 100.0
-    accel_correction: 10.0
-    gyro_correction: 100.0
-    mount_matrix:
-      x: [-1, 0, 0]
-      y: [0, 0, 1]
-      z: [0, 1, 0]
-"#,
-        )
-        .unwrap();
-        assert_eq!(sample_rate_from_config(Some(&config)), Some(100.0));
-        assert_eq!(use_buffer_from_config(Some(&config)), Some(false));
-        assert_eq!(corrections_from_config(Some(&config)), (10.0, 100.0));
-        let matrix = mount_matrix_from_config(Some(&config)).unwrap();
-        assert_eq!(matrix.x, (-1.0, 0.0, 0.0));
-        assert_eq!(matrix.y, (0.0, 0.0, 1.0));
     }
 
-    #[test]
-    fn legacy_settings_and_default_corrections_remain_supported() {
-        let config: config::SourceDevice = serde_yaml::from_str(
-            r#"
-group: imu
-iio:
-  name: gyro_3d
-  sample_rate: 80.0
-  mount_matrix:
-    x: [-1, 0, 0]
-    y: [0, 1, 0]
-    z: [0, 0, 1]
-"#,
-        )
-        .unwrap();
-        assert_eq!(sample_rate_from_config(Some(&config)), Some(80.0));
-        assert_eq!(
-            mount_matrix_from_config(Some(&config)).unwrap().x,
-            (-1.0, 0.0, 0.0)
-        );
-        assert_eq!(corrections_from_config(Some(&config)), (1.0, 1.0));
-        assert_eq!(use_buffer_from_config(Some(&config)), None);
+    fn to_value(&self) -> Option<InputValue> {
+        let data = match self {
+            event::Event::Accelerometer(data) | event::Event::Gyroscope(data) => data,
+        };
+        Some(InputValue::Vector3 {
+            x: Some(data.roll * data.scale),
+            y: Some(data.pitch * data.scale),
+            z: Some(data.yaw * data.scale),
+        })
     }
 
-    #[test]
-    fn raw_and_sysfs_events_apply_si_scale_and_correction_exactly_once() {
-        let events = translate_events(
-            vec![
-                Event::Accelerometer(AxisData {
-                    roll: 2.0,
-                    pitch: -4.0,
-                    yaw: 0.0,
-                    scale: 0.25,
-                }),
-                Event::Gyroscope(AxisData {
-                    roll: 0.5,
-                    pitch: -1.0,
-                    yaw: 0.0,
-                    scale: 1.0,
-                }),
-            ],
-            10.0,
-            100.0,
-        );
-        assert_eq!(
-            events[0].as_capability(),
-            Capability::Accelerometer(Source::Center)
-        );
-        assert_eq!(
-            events[1].as_capability(),
-            Capability::Gyroscope(Source::Center)
-        );
-        assert!(matches!(
-            events[0].get_value(),
-            InputValue::Vector3 {
-                x: Some(5.0),
-                y: Some(-10.0),
-                z: Some(0.0)
+    fn from_capability(capability: &Capability) -> Option<Self> {
+        match capability {
+            Capability::Accelerometer(Source::Center) => {
+                Some(event::Event::Accelerometer(event::AxisData::default()))
             }
-        ));
-        assert!(matches!(
-            events[1].get_value(),
-            InputValue::Vector3 {
-                x: Some(50.0),
-                y: Some(-100.0),
-                z: Some(0.0)
+            Capability::Gyroscope(Source::Center) => {
+                Some(event::Event::Gyroscope(event::AxisData::default()))
             }
-        ));
+            _ => None,
+        }
     }
 }

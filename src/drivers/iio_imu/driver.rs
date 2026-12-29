@@ -43,7 +43,9 @@ enum ReadMode {
 pub struct Driver {
     mount_matrix: MountMatrix,
     mode: ReadMode,
-    filtered_events: HashSet<Capability>,
+    filtered_events: Vec<Event>,
+    accel_correction: f64,
+    gyro_correction: f64,
     poll_interval: Duration,
     accel_state: Option<AxisData>,
     gyro_state: Option<AxisData>,
@@ -62,6 +64,8 @@ impl Driver {
         matrix: Option<MountMatrix>,
         use_buffer: Option<bool>,
         sample_rate: Option<f64>,
+        accel_correction: f64,
+        gyro_correction: f64,
         trigger: TriggerStrategy,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Self::new_at(
@@ -70,6 +74,7 @@ impl Driver {
             matrix,
             use_buffer,
             sample_rate,
+            (accel_correction, gyro_correction),
             trigger,
         )
     }
@@ -80,8 +85,10 @@ impl Driver {
         matrix: Option<MountMatrix>,
         use_buffer: Option<bool>,
         sample_rate: Option<f64>,
+        corrections: (f64, f64),
         trigger: TriggerStrategy,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let (accel_correction, gyro_correction) = corrections;
         if !base.is_dir() {
             return Err(format!("IIO device path not found: {}", base.display()).into());
         }
@@ -128,6 +135,8 @@ impl Driver {
         Ok(Self {
             mount_matrix,
             mode,
+            accel_correction,
+            gyro_correction,
             filtered_events: Default::default(),
             poll_interval,
             accel_state: None,
@@ -175,7 +184,18 @@ impl Driver {
     }
 
     pub fn update_filtered_events(&mut self, events: HashSet<Capability>) {
-        self.filtered_events = events;
+        self.filtered_events = events
+            .into_iter()
+            .filter_map(|cap| match cap {
+                Capability::Accelerometer(Source::Center) => {
+                    Some(Event::Accelerometer(AxisData::default()))
+                }
+                Capability::Gyroscope(Source::Center) => {
+                    Some(Event::Gyroscope(AxisData::default()))
+                }
+                _ => None,
+            })
+            .collect();
     }
 
     pub fn has_accel(&self) -> bool {
@@ -224,10 +244,12 @@ impl Driver {
         let start = Instant::now();
         let accel_enabled = !self
             .filtered_events
-            .contains(&Capability::Accelerometer(Source::Center));
+            .iter()
+            .any(|e| e.variant_eq(&Event::Accelerometer(AxisData::default())));
         let gyro_enabled = !self
             .filtered_events
-            .contains(&Capability::Gyroscope(Source::Center));
+            .iter()
+            .any(|e| e.variant_eq(&Event::Gyroscope(AxisData::default())));
         let (accel, gyro) = match &mut self.mode {
             ReadMode::Buffer {
                 source,
@@ -265,6 +287,7 @@ impl Driver {
         };
         let mut events = Vec::new();
         if let Some(mut data) = accel {
+            Self::apply_correction(&mut data, self.accel_correction);
             self.rotate_value(&mut data);
             if self.accel_state.as_ref() != Some(&data) {
                 self.accel_state = Some(data.clone());
@@ -272,6 +295,7 @@ impl Driver {
             }
         }
         if let Some(mut data) = gyro {
+            Self::apply_correction(&mut data, self.gyro_correction);
             self.rotate_value(&mut data);
             if self.gyro_state.as_ref() != Some(&data) {
                 self.gyro_state = Some(data.clone());
@@ -292,6 +316,19 @@ impl Driver {
         Ok(events)
     }
 
+    /// Apply the configured correction factor to the given axis data
+    fn apply_correction(value: &mut AxisData, correction: f64) {
+        value.roll *= correction;
+        value.pitch *= correction;
+        value.yaw *= correction;
+    }
+
+    /// Rotate the given axis data according to the mount matrix. This is used
+    /// to calculate the final value according to the sensor oritentation.
+    // Values are intended to be multiplied as:
+    //   x' = mxx * x + myx * y + mzx * z
+    //   y' = mxy * x + myy * y + mzy * z
+    //   z' = mxz * x + myz * y + mzz * z
     fn rotate_value(&self, value: &mut AxisData) {
         let (x, y, z) = (value.roll, value.pitch, value.yaw);
         let m = &self.mount_matrix;
@@ -319,6 +356,7 @@ mod tests {
             None,
             Some(false),
             Some(1000.0),
+            (2.0, 1.0),
             TriggerStrategy::Hrtimer("never-created".into()),
         )
         .unwrap();
@@ -327,7 +365,7 @@ mod tests {
         assert_eq!(driver.poll_fd(), None);
         let events = driver.poll().unwrap();
         assert!(
-            matches!(&events[..], [Event::Accelerometer(data)] if data.roll * data.scale == 5.0)
+            matches!(&events[..], [Event::Accelerometer(data)] if data.roll * data.scale == 10.0)
         );
         assert!(driver.poll().unwrap().is_empty()); // upstream unchanged-sample suppression
         driver.update_filtered_events(HashSet::from([Capability::Accelerometer(Source::Center)]));
@@ -335,7 +373,7 @@ mod tests {
         assert!(driver.poll().unwrap().is_empty());
         driver.update_filtered_events(HashSet::new());
         assert!(
-            matches!(&driver.poll().unwrap()[..], [Event::Accelerometer(data)] if data.roll * data.scale == 6.0)
+            matches!(&driver.poll().unwrap()[..], [Event::Accelerometer(data)] if data.roll * data.scale == 12.0)
         );
     }
 
@@ -352,6 +390,7 @@ mod tests {
             None,
             None,
             Some(1000.0),
+            (1.0, 1.0),
             TriggerStrategy::FindExisting,
         )
         .unwrap();
@@ -372,6 +411,7 @@ mod tests {
             None,
             Some(false),
             None,
+            (1.0, 1.0),
             TriggerStrategy::FindExisting,
         )
         .unwrap();

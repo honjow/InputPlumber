@@ -41,16 +41,14 @@ use crate::input::{
 use crate::udev::{
     self,
     device::{AttributeGetter, UdevDevice},
+    hide_device, HideFlag,
 };
-use crate::watcher::{self, WatchEvent};
 use crate::{
     constants::{BUS_PREFIX, BUS_SOURCES_PREFIX, BUS_TARGETS_PREFIX},
     dbus::interface::manager::ManagerInterface,
 };
 use crate::{dmi::get_dmi_data, input::composite_device::CompositeDevice};
 
-const DEV_PATH: &str = "/dev";
-const INPUT_PATH: &str = "/dev/input";
 const BUFFER_SIZE: usize = 20480;
 const UDEV_INIT_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Max recheck attempts before an uninitialized device is dropped
@@ -164,6 +162,8 @@ pub struct Manager {
     /// Map of source devices being used by a [CompositeDevice].
     /// E.g. {"evdev://event0": "/org/shadowblip/InputPlumber/CompositeDevice0"}
     source_devices_used: HashMap<String, String>,
+    /// Enumeration ids of managed source devices, keyed by device id.
+    source_enumeration_ids: HashMap<String, String>,
     /// Mapping of DBus path to its corresponding [CompositeDevice] handle
     /// E.g. {"/org/shadowblip/InputPlumber/CompositeDevice0": <Handle>}
     composite_devices: HashMap<String, CompositeDeviceClient>,
@@ -194,6 +194,83 @@ pub struct Manager {
     /// Devices that udev has not finished initializing, keyed by
     /// (subsystem, sysname) with the recheck attempt count
     uninitialized_udev_devices: HashMap<(String, String), u32>,
+}
+
+/// Returns the hidraw driver type for a source device, if one matches.
+fn get_hidraw_driver_type(
+    config: &CompositeDeviceConfig,
+    udev: &UdevDevice,
+) -> Option<hidraw::DriverType> {
+    if udev.subsystem() != "hidraw" {
+        return None;
+    }
+    let matched = config.get_matching_device(&DeviceInfo::Udev(udev.clone()));
+    hidraw::HidRawDevice::get_driver_type(udev, matched.as_ref())
+}
+
+/// Returns the HID enumeration id currently bound to a device id's node.
+fn live_enumeration_id(id: &str) -> String {
+    let Some((kind, name)) = id.split_once("://") else {
+        return String::new();
+    };
+    let class = match kind {
+        "evdev" => "input",
+        "hidraw" => "hidraw",
+        _ => return String::new(),
+    };
+    let Ok(target) = std::fs::read_link(format!("/sys/class/{class}/{name}/device")) else {
+        return String::new();
+    };
+    let Some(name) = target.file_name() else {
+        return String::new();
+    };
+    let name = name.to_string_lossy().into_owned();
+    let p = name.as_bytes();
+    if p.len() == 19 && p[4] == b':' && p[9] == b':' && p[14] == b'.' {
+        return name;
+    }
+    String::new()
+}
+
+/// Hide the node before its driver opens it. Hiding a node that is already open leaves the
+/// driver reading a node that no longer exists.
+async fn hide_source_device(config: &CompositeDeviceConfig, device: &DeviceInfo) {
+    let matched = config.get_matching_device(device);
+    let passthru = matched
+        .as_ref()
+        .and_then(|c| c.passthrough)
+        .unwrap_or(false);
+    if passthru {
+        return;
+    }
+
+    let DeviceInfo::Udev(device) = device;
+    let subsystem = device.subsystem();
+    if subsystem == "iio" || subsystem == "tty" {
+        return;
+    }
+
+    // The device should be hidden if either the udev device has the appropriate property set
+    // OR if inputplumber was run with the appropriate environment variable.
+    let hide_from_root = match std::env::var("HIDE_DEVICES_FROM_ROOT") {
+        Ok(value) => value == "1" || value == "true",
+        Err(_) => device
+            .get_property("HIDE_DEVICES_FROM_ROOT")
+            .map(|value| value == "1" || value == "true")
+            .unwrap_or(false),
+    };
+    let flags: &[HideFlag] = if hide_from_root {
+        &[HideFlag::ChangePermissions, HideFlag::MoveSourceDevice]
+    } else {
+        &[HideFlag::ChangePermissions]
+    };
+
+    let source_path = device.devnode();
+    log::debug!("Hiding device: {source_path}");
+    if let Err(e) = hide_device(source_path.as_str(), flags).await {
+        log::warn!("Failed to hide device '{source_path}': {e:?}");
+    }
+    log::debug!("Finished hiding device: {source_path}");
 }
 
 impl Manager {
@@ -228,6 +305,7 @@ impl Manager {
             source_devices: HashMap::new(),
             source_device_dbus_paths: HashMap::new(),
             source_devices_used: HashMap::new(),
+            source_enumeration_ids: HashMap::new(),
             target_devices: HashMap::new(),
             used_configs: HashMap::new(),
             composite_device_sources: HashMap::new(),
@@ -245,33 +323,12 @@ impl Manager {
     pub async fn run(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let cmd_tx_all_devices = self.tx.clone();
 
-        // Watch for hidraw/evdev inotify events.
-        // TODO: when we reload the udev device it triggers the udev watcher. We do this to break
-        // access to the file descriptor for processes that have already authenticated. Figure out
-        // a way to do this only using the udev events.
-        let (watcher_tx, mut watcher_rx) = mpsc::channel(BUFFER_SIZE);
-        if std::path::Path::new(DEV_PATH).exists() {
-            let tx = watcher_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                log::info!("Started hidraw device discovery thread");
-                watcher::watch(DEV_PATH.into(), tx)
-            });
-        }
-        if std::path::Path::new(INPUT_PATH).exists() {
-            let tx = watcher_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                log::info!("Started evdev device discovery thread");
-                watcher::watch(INPUT_PATH.into(), tx)
-            });
-        }
-
         log::debug!("Starting input manager task...");
 
         self.listen_on_dbus();
         let _ = tokio::join!(
             Self::discover_all_devices(&cmd_tx_all_devices),
-            Self::watch_iio_devices(self.tx.clone()),
-            Self::watch_devnodes(self.tx.clone(), &mut watcher_rx),
+            Self::watch_udev_devices(self.tx.clone()),
             Self::watch_logind_sleep(self.tx.clone()),
             self.events_loop()
         );
@@ -726,11 +783,12 @@ impl Manager {
     }
 
     /// Create a [CompositeDevice] from the given configuration
-    async fn create_composite_device_from_config(
+    fn create_composite_device_from_config(
         &mut self,
         path: PathBuf,
         config: &CompositeDeviceConfig,
         device: DeviceInfo,
+        driver_type: Option<hidraw::DriverType>,
     ) -> Result<CompositeDevice, Box<dyn Error>> {
         // Lookup the capability map associated with this config if it exists
         let capability_map = if let Some(map_id) = config.capability_map_id.clone() {
@@ -751,6 +809,7 @@ impl Manager {
             device,
             self.next_composite_dbus_path()?,
             capability_map,
+            driver_type,
         )?;
 
         // Check to see if there's already a CompositeDevice for
@@ -988,22 +1047,6 @@ impl Manager {
             "Starting CompositeDevice at {composite_path} with the following sources: {source_device_ids:?}"
         );
 
-        if !self.composite_device_sources.contains_key(&composite_path) {
-            self.composite_device_sources
-                .insert(composite_path.clone(), Vec::new());
-        }
-        let sources = self
-            .composite_device_sources
-            .get_mut(&composite_path)
-            .unwrap();
-        for id in source_device_ids {
-            self.source_devices_used
-                .insert(id.clone(), composite_path.clone());
-            self.source_devices
-                .insert(id.clone(), source_device.clone());
-            sources.push((source_device.clone(), id));
-        }
-
         // Get a handle to the device
         let client = device.client();
 
@@ -1034,6 +1077,20 @@ impl Manager {
         device.listen_on_dbus().await?;
 
         // Add the device to our maps
+        let mut sources = Vec::with_capacity(source_device_ids.len());
+        for id in source_device_ids {
+            let enumeration = live_enumeration_id(&id);
+            if !enumeration.is_empty() {
+                self.source_enumeration_ids.insert(id.clone(), enumeration);
+            }
+            self.source_devices_used
+                .insert(id.clone(), composite_path.clone());
+            self.source_devices
+                .insert(id.clone(), source_device.clone());
+            sources.push((source_device.clone(), id));
+        }
+        self.composite_device_sources
+            .insert(composite_path.clone(), sources);
         self.composite_devices
             .insert(composite_path.clone(), client);
         log::trace!("Managed source devices: {:?}", self.source_devices_used);
@@ -1089,7 +1146,9 @@ impl Manager {
             to_remove.push(id.clone());
         }
         for id in to_remove {
+            self.source_enumeration_ids.remove(&id);
             self.source_devices_used.remove::<String>(&id);
+            self.source_devices.remove(&id);
         }
 
         // Find any target devices that were in use by the composite device
@@ -1126,6 +1185,8 @@ impl Manager {
         log::debug!("Used config removed: {}", path);
         self.composite_device_targets.remove(&path);
         log::debug!("Used target devices: {:?}", self.composite_device_targets);
+        self.composite_device_sources.remove(&path);
+        log::debug!("Used source devices removed: {}", path);
 
         Ok(())
     }
@@ -1139,10 +1200,32 @@ impl Manager {
         id: String,
         device: DeviceInfo,
     ) -> Result<(), Box<dyn Error>> {
-        // Ignore the device if it's already in use.
-        if let Some(device_path) = self.source_devices_used.get(&id) {
-            log::debug!("Source device {id} already in use by {device_path}. Skipping.");
-            return Ok(());
+        // The node was reused by a newer enumeration, so the entry is stale.
+        let enumeration = live_enumeration_id(&id);
+        if let Some(device_path) = self.source_devices_used.get(&id).cloned() {
+            let stale = self
+                .source_enumeration_ids
+                .get(&id)
+                .is_some_and(|cached| !enumeration.is_empty() && *cached != enumeration);
+            if !stale {
+                log::debug!("Source device {id} already in use by {device_path}. Skipping.");
+                if !enumeration.is_empty() {
+                    self.source_enumeration_ids.insert(id, enumeration);
+                }
+                return Ok(());
+            }
+            log::debug!("Source device {id} was re-enumerated as {enumeration}, removing stale entry from {device_path}");
+            self.source_device_dbus_paths.remove(&id);
+            if let Err(err) = self
+                .on_source_device_removed(device.clone(), id.clone())
+                .await
+            {
+                log::warn!("Failed to remove stale source device {id}: {err}");
+                self.remove_stopped_source_device(&device_path, &id);
+            }
+        }
+        if !enumeration.is_empty() {
+            self.source_enumeration_ids.insert(id.clone(), enumeration);
         }
 
         // Check all existing composite devices to see if this device is part of
@@ -1230,7 +1313,15 @@ impl Manager {
                 continue;
             };
 
-            self.add_device_to_composite_device(device, client).await?;
+            let DeviceInfo::Udev(udev) = &device;
+            let driver_type = get_hidraw_driver_type(config, udev);
+            if device.kind() == "hidraw" && driver_type.is_none() {
+                log::warn!("No driver for hidraw interface {id}");
+                continue;
+            }
+
+            self.add_device_to_composite_device(config, device, client, driver_type)
+                .await?;
             self.source_devices_used
                 .insert(id.clone(), composite_device.clone());
             let composite_id = composite_device.clone();
@@ -1288,9 +1379,16 @@ impl Manager {
                     "Found a matching {} device {id} in config {path:?}, creating CompositeDevice",
                     device.kind()
                 );
-                let dev = self
-                    .create_composite_device_from_config(path, &config, device)
-                    .await?;
+                let DeviceInfo::Udev(udev) = &device;
+                let driver_type = get_hidraw_driver_type(&config, udev);
+                if device.kind() == "hidraw" && driver_type.is_none() {
+                    log::warn!("No driver for hidraw interface {id}");
+                    return Ok(());
+                }
+                hide_source_device(&config, &device).await;
+
+                let dev =
+                    self.create_composite_device_from_config(path, &config, device, driver_type)?;
 
                 // Get the target input devices from the config
                 let target_devices_config = config.target_devices.clone();
@@ -1347,6 +1445,7 @@ impl Manager {
             return Err(format!("Device {} not found in composite device sources", id).into());
         }
         sources.remove(idx.unwrap());
+        self.source_enumeration_ids.remove(&id);
         self.source_devices.remove(&id);
         self.source_devices_used.remove(&id);
 
@@ -1357,6 +1456,7 @@ impl Manager {
     /// composite device. This is idempotent since the device may have
     /// already been cleaned up by a udev removal event.
     fn remove_stopped_source_device(&mut self, composite_path: &str, device_id: &str) {
+        self.source_enumeration_ids.remove(device_id);
         self.source_devices_used.remove(device_id);
         self.source_devices.remove(device_id);
         if let Some(sources) = self.composite_device_sources.get_mut(composite_path) {
@@ -1620,6 +1720,19 @@ impl Manager {
         let dev_name = device.name();
         let sys_name = device.sysname();
         log::debug!("Device removed: {dev_name} ({sys_name})");
+
+        // udev reports a remove when another driver takes the interface, then re-adds it.
+        // The old source still holds the node, so the re-add cannot open it.
+        let syspath = PathBuf::from(device.syspath());
+        let devnode = device.devnode();
+        let devnode_gone = !devnode.is_empty() && !PathBuf::from(&devnode).exists();
+        if syspath.exists() && !devnode_gone {
+            log::debug!(
+                "Ignoring remove uevent for {dev_name} ({sys_name}): device is still present"
+            );
+            return Ok(());
+        }
+
         let path = ObjectPath::from_string_unchecked(format!("{BUS_SOURCES_PREFIX}/{sys_name}"));
         log::debug!("Device dbus path: {path}");
 
@@ -1630,6 +1743,20 @@ impl Manager {
             return Ok(());
         }
         log::debug!("Device ID: {id}");
+
+        // The remove refers to an enumeration older than one already in use.
+        let enumeration = device.enumeration_id();
+        if !enumeration.is_empty()
+            && self
+                .source_enumeration_ids
+                .get(&id)
+                .is_some_and(|cached| *cached != enumeration)
+        {
+            log::debug!(
+                "Ignoring remove uevent for {dev_name} ({sys_name}): superseded by a newer enumeration"
+            );
+            return Ok(());
+        }
 
         // Signal that a source device was removed
         self.source_device_dbus_paths.remove(&id);
@@ -1724,12 +1851,16 @@ impl Manager {
         }
     }
 
-    /// Watch for IIO device events
-    fn watch_iio_devices(
+    /// Watch for udev add/remove events for monitored subsystems.
+    fn watch_udev_devices(
         cmd_tx: mpsc::Sender<ManagerCommand>,
     ) -> tokio::task::JoinHandle<Result<(), Box<dyn Error + std::marker::Send + Sync>>> {
         task::spawn_blocking(move || {
-            let mut monitor = MonitorBuilder::new()?.match_subsystem("iio")?.listen()?;
+            let mut monitor = MonitorBuilder::new()?
+                .match_subsystem("hidraw")?
+                .match_subsystem("iio")?
+                .match_subsystem("input")?
+                .listen()?;
 
             let mut poll = Poll::new()?;
             let mut events = Events::with_capacity(1024);
@@ -1746,11 +1877,15 @@ impl Manager {
                     let device = event.device();
                     let dev_name = device.name();
                     let dev_sysname = device.sysname().to_string_lossy();
+                    let subsystem = device
+                        .subsystem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
 
                     match action.to_string_lossy().trim() {
                         "add" => {
                             log::debug!(
-                                "Got udev add action for iio device {dev_name} ({dev_sysname})"
+                                "Got udev add action for {subsystem} device {dev_name} ({dev_sysname})"
                             );
                             cmd_tx.blocking_send(ManagerCommand::DeviceAdded {
                                 device: device.into(),
@@ -1758,123 +1893,22 @@ impl Manager {
                         }
                         "remove" => {
                             log::debug!(
-                                "Got udev remove action for iio device {dev_name} ({dev_sysname})"
+                                "Got udev remove action for {subsystem} device {dev_name} ({dev_sysname})"
                             );
                             cmd_tx.blocking_send(ManagerCommand::DeviceRemoved {
                                 device: device.into(),
                             })?;
                         }
                         unhandled_action => {
-                            log::trace!("Unhandled udev action for iio device {dev_name} ({dev_sysname}: {unhandled_action}");
+                            log::trace!(
+                                "Unhandled udev action for {subsystem} device {dev_name} ({dev_sysname}): {unhandled_action}"
+                            );
                         }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
         })
-    }
-
-    /// Watch for appearance and disappearence of devices is /dev and associate the corresponding udev device
-    async fn watch_devnodes(
-        cmd_tx: mpsc::Sender<ManagerCommand>,
-        watcher_rx: &mut mpsc::Receiver<WatchEvent>,
-    ) {
-        'outer: while let Some(event) = watcher_rx.recv().await {
-            match event {
-                WatchEvent::Create { name, base_path } => {
-                    let subsystem = {
-                        match base_path.as_str() {
-                            "/dev" => {
-                                if !name.starts_with("hidraw") {
-                                    None
-                                } else {
-                                    Some("hidraw")
-                                }
-                            }
-                            "/dev/input" => Some("input"),
-
-                            _ => None,
-                        }
-                    };
-                    let Some(subsystem) = subsystem else {
-                        log::trace!("No supported subsystem detected for {base_path}/{name}");
-                        continue;
-                    };
-
-                    // Ensure the path is a valid devnode
-                    let full_path = PathBuf::from(format!("{base_path}/{name}"));
-                    if full_path.is_dir() {
-                        log::trace!("Devnode path {base_path}/{name} is a directory. Skipping.");
-                        continue;
-                    }
-
-                    // Wait until the device has initialized with udev
-                    const MAX_TRIES: u8 = 80;
-                    let mut attempt: u8 = 0;
-                    loop {
-                        // Break after max attempts reached
-                        if attempt > MAX_TRIES {
-                            log::warn!("Unable to create initialized UdevDevice for {base_path}/{name} after {MAX_TRIES} attempts.");
-                            continue 'outer;
-                        }
-
-                        // Try to get the device from udev to check its initialization state
-                        {
-                            let Ok(device) = ::udev::Device::from_subsystem_sysname(
-                                subsystem.to_string(),
-                                name.clone(),
-                            ) else {
-                                log::debug!(
-                                    "Unable to create UdevDevice from {base_path}/{name} to check initialization"
-                                );
-                                attempt += 1;
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
-                            };
-
-                            if device.is_initialized() {
-                                break;
-                            }
-                        };
-                        log::trace!("{base_path}/{name} is not yet initialized by udev");
-
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        attempt += 1;
-                    }
-
-                    // Create a udev device for the device
-                    let Ok(device) =
-                        ::udev::Device::from_subsystem_sysname(subsystem.to_string(), name.clone())
-                    else {
-                        log::warn!("Unable to create UdevDevice from {base_path}/{name}");
-                        continue;
-                    };
-
-                    // Notify the manager that a device was added
-                    log::debug!("Got inotify add action for {base_path}/{name}");
-                    let result = cmd_tx
-                        .send(ManagerCommand::DeviceAdded {
-                            device: device.into(),
-                        })
-                        .await;
-                    if let Err(e) = result {
-                        log::error!("Unable to send command: {:?}", e);
-                    }
-                }
-                WatchEvent::Delete { name, base_path } => {
-                    let device = UdevDevice::from_devnode(base_path.as_str(), name.as_str());
-                    log::debug!("Got inotify remove action for {base_path}/{name}");
-                    let result = cmd_tx
-                        .send(ManagerCommand::DeviceRemoved {
-                            device: device.into(),
-                        })
-                        .await;
-                    if let Err(e) = result {
-                        log::error!("Unable to send command: {:?}", e);
-                    }
-                }
-            }
-        }
     }
 
     /// Performs initial input device discovery of all supported subsystems
@@ -1964,10 +1998,13 @@ impl Manager {
 
     async fn add_device_to_composite_device(
         &self,
+        config: &CompositeDeviceConfig,
         device: DeviceInfo,
         client: &CompositeDeviceClient,
+        driver_type: Option<hidraw::DriverType>,
     ) -> Result<(), Box<dyn Error>> {
-        client.add_source_device(device).await?;
+        hide_source_device(config, &device).await;
+        client.add_source_device(device, driver_type).await?;
         Ok(())
     }
 

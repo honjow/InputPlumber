@@ -52,6 +52,8 @@ impl AccelGyro3dImu {
             mount_matrix.clone(),
             use_buffer,
             sample_rate,
+            accel_correction,
+            gyro_correction,
             TriggerStrategy::FindExisting,
         )?;
         // Sensor hubs may expose accelerometer and gyroscope as separate devices.
@@ -82,11 +84,7 @@ impl SourceInputDevice for AccelGyro3dImu {
         let Some(driver) = self.driver.as_mut() else {
             return Ok(vec![]);
         };
-        Ok(translate_events(
-            driver.poll()?,
-            self.accel_correction,
-            self.gyro_correction,
-        ))
+        Ok(translate_events(driver.poll()?))
     }
 
     fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
@@ -124,6 +122,8 @@ impl SourceInputDevice for AccelGyro3dImu {
             self.mount_matrix.clone(),
             self.use_buffer,
             self.sample_rate,
+            self.accel_correction,
+            self.gyro_correction,
             TriggerStrategy::FindExisting,
         ) {
             Ok(mut driver) => {

@@ -92,7 +92,7 @@ pub enum ReportType {
     GetSettingsDefaults = 0x8C,
     SetControllerMode = 0x8D,
     LoadDefaultSettings = 0x8E,
-    TriggerHapticPulse = 0x8F,
+    TriggerRepeatedHapticPulse = 0x8F,
     TurnOffController = 0x9F,
     GetDeviceInfo = 0xA1,
     CalibrateTrackpads = 0xA7,
@@ -124,8 +124,10 @@ pub enum ReportType {
     ResetIMU = 0xCE,
     UnknownDc = 0xDC,
     UnknownE2 = 0xE2,
-    TriggerHapticCommand = 0xEA,
-    TriggerRumbleCommand = 0xEB,
+    TriggerHapticPulse = 0xEA,
+    TriggerVibration = 0xEB,
+    // Placeholder report id for TriggerVibrationExtended, pending confirmation
+    TriggerVibrationExtended = 0xEC,
 }
 
 impl TryFrom<u8> for ReportType {
@@ -149,7 +151,7 @@ impl TryFrom<u8> for ReportType {
             0x8C => Ok(Self::GetSettingsDefaults),
             0x8D => Ok(Self::SetControllerMode),
             0x8E => Ok(Self::LoadDefaultSettings),
-            0x8F => Ok(Self::TriggerHapticPulse),
+            0x8F => Ok(Self::TriggerRepeatedHapticPulse),
             0xB4 => Ok(Self::DongleGetWirelessState),
             0x9F => Ok(Self::TurnOffController),
             0xA1 => Ok(Self::GetDeviceInfo),
@@ -182,8 +184,8 @@ impl TryFrom<u8> for ReportType {
             0xCE => Ok(Self::ResetIMU),
             0xDC => Ok(Self::UnknownDc),
             0xE2 => Ok(Self::UnknownE2),
-            0xEA => Ok(Self::TriggerHapticCommand),
-            0xEB => Ok(Self::TriggerRumbleCommand),
+            0xEA => Ok(Self::TriggerHapticPulse),
+            0xEB => Ok(Self::TriggerVibration),
             _ => Err("Invalid report type"),
         }
     }
@@ -616,6 +618,15 @@ pub enum PadSide {
     Both = 2,
 }
 
+/// Side of a trigger haptic pulse. The 0x8F pulse report encodes side
+/// inverted relative to `PadSide` in the 0xEA/0xEB trackpad haptic reports.
+#[derive(PrimitiveEnum_u8, Clone, Copy, PartialEq, Debug)]
+pub enum TriggerSide {
+    Right = 0,
+    Left = 1,
+    Both = 2,
+}
+
 #[derive(PrimitiveEnum_u8, Clone, Copy, PartialEq, Debug)]
 pub enum Intensity {
     Default = 0,
@@ -623,6 +634,30 @@ pub enum Intensity {
     Medium = 2,
     Long = 3,
     Insane = 4,
+}
+
+impl Intensity {
+    /// One-shot trackpad haptic duration in ms for a tick
+    pub fn to_tick(&self) -> u8 {
+        match self {
+            Intensity::Default => 50,
+            Intensity::Short => 35,
+            Intensity::Medium => 65,
+            Intensity::Long => 80,
+            Intensity::Insane => 95,
+        }
+    }
+
+    /// One-shot trackpad haptic duration in ms for a click
+    pub fn to_click(&self) -> u8 {
+        match self {
+            Intensity::Default => 150,
+            Intensity::Short => 120,
+            Intensity::Medium => 180,
+            Intensity::Long => 210,
+            Intensity::Insane => 240,
+        }
+    }
 }
 
 #[derive(PrimitiveEnum_u8, Clone, Copy, PartialEq, Debug)]
@@ -636,17 +671,18 @@ pub enum CommandType {
  * Send a haptic pulse to the trackpads
  * Duration and interval are measured in microseconds, count is the number
  * of pulses to send for duration time with interval microseconds between them
- * and gain is measured in decibels, ranging from -24 to +6
+ * and gain is a power scale dB offset ranging from -24 to +6 where 0 plays
+ * the nominal level
  */
 #[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
 #[packed_struct(bit_numbering = "msb0")]
-pub struct PackedHapticPulseReport {
+pub struct PackedTriggerRepeatedHapticPulse {
     #[packed_field(bytes = "0")]
     pub report_id: u8,
     #[packed_field(bytes = "1")]
     pub report_size: u8,
     #[packed_field(bytes = "2", ty = "enum")]
-    pub side: PadSide,
+    pub side: TriggerSide,
     #[packed_field(bytes = "3..=4", endian = "lsb")]
     pub duration_us: Integer<u16, packed_bits::Bits<16>>,
     #[packed_field(bytes = "5..=6", endian = "lsb")]
@@ -657,28 +693,16 @@ pub struct PackedHapticPulseReport {
     pub gain: i8,
 }
 
-impl PackedHapticPulseReport {
+impl PackedTriggerRepeatedHapticPulse {
     pub fn new() -> Self {
         Self {
-            report_id: ReportType::TriggerHapticPulse as u8,
+            report_id: ReportType::TriggerRepeatedHapticPulse as u8,
             report_size: 8,
-            side: PadSide::Both,
+            side: TriggerSide::Both,
             duration_us: Integer::from_primitive(0),
             interval_us: Integer::from_primitive(0),
             repeat_count: Integer::from_primitive(0),
             gain: 0,
-        }
-    }
-
-    /// (weak, strong) rumble magnitudes for devices that must fake this pulse
-    /// with a plain on/off motor, derived from side and gain (dB, -24 to +6).
-    pub fn magnitudes(&self) -> (u16, u16) {
-        let normalized_gain = (self.gain as i16 + 24).clamp(0, 30) as f64 / 30.0;
-        let magnitude = (normalized_gain * u16::MAX as f64) as u16;
-        match self.side {
-            PadSide::Left => (0, magnitude),
-            PadSide::Right => (magnitude, 0),
-            PadSide::Both => (magnitude, magnitude),
         }
     }
 
@@ -691,7 +715,7 @@ impl PackedHapticPulseReport {
     }
 }
 
-impl Default for PackedHapticPulseReport {
+impl Default for PackedTriggerRepeatedHapticPulse {
     fn default() -> Self {
         Self::new()
     }
@@ -699,38 +723,113 @@ impl Default for PackedHapticPulseReport {
 
 #[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
 #[packed_struct(bit_numbering = "msb0", size_bytes = "64")]
-pub struct PackedRumbleReport {
+pub struct PackedTriggerVibration {
     #[packed_field(bytes = "0")]
     pub cmd_id: u8,
     #[packed_field(bytes = "1")]
     pub report_size: u8,
     #[packed_field(bytes = "2")]
     pub unk_2: u8,
-    #[packed_field(bytes = "3", endian = "lsb")]
-    pub event_type: u8,
-    #[packed_field(bytes = "4", endian = "lsb")]
-    pub intensity: u8,
+    #[packed_field(bytes = "3..=4", endian = "lsb")]
+    pub intensity: Integer<u16, packed_bits::Bits<16>>,
     #[packed_field(bytes = "5..=6", endian = "lsb")]
     pub left_speed: Integer<u16, packed_bits::Bits<16>>,
     #[packed_field(bytes = "7..=8", endian = "lsb")]
     pub right_speed: Integer<u16, packed_bits::Bits<16>>,
+    /// Left motor gain
+    #[packed_field(bytes = "9")]
+    pub left_gain: i8,
+    /// Right motor gain
+    #[packed_field(bytes = "10")]
+    pub right_gain: i8,
 }
 
-impl PackedRumbleReport {
+impl PackedTriggerVibration {
     pub fn new() -> Self {
         Self {
-            cmd_id: ReportType::TriggerRumbleCommand as u8,
+            cmd_id: ReportType::TriggerVibration as u8,
             report_size: 9,
             unk_2: 0,
-            event_type: 0,
-            intensity: 0,
+            intensity: Integer::from_primitive(0),
             left_speed: Integer::from_primitive(0),
             right_speed: Integer::from_primitive(0),
+            left_gain: 0,
+            right_gain: 0,
+        }
+    }
+
+    /// Create a rumble report with the given left and right magnitudes
+    pub fn with_magnitudes(left: u16, right: u16) -> Self {
+        Self {
+            left_speed: Integer::from_primitive(left),
+            right_speed: Integer::from_primitive(right),
+            ..Self::new()
         }
     }
 }
 
-impl Default for PackedRumbleReport {
+impl Default for PackedTriggerVibration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// TriggerVibrationExtended output report
+#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
+#[packed_struct(bit_numbering = "msb0", size_bytes = "12")]
+pub struct PackedTriggerVibrationExtended {
+    #[packed_field(bytes = "0")]
+    pub cmd_id: u8,
+    #[packed_field(bytes = "1")]
+    pub report_size: u8,
+    #[packed_field(bytes = "2..=3", endian = "lsb")]
+    pub left_speed: Integer<u16, packed_bits::Bits<16>>,
+    #[packed_field(bytes = "4..=5", endian = "lsb")]
+    pub right_speed: Integer<u16, packed_bits::Bits<16>>,
+    #[packed_field(bytes = "6..=7", endian = "lsb")]
+    pub left_trigger_speed: Integer<u16, packed_bits::Bits<16>>,
+    #[packed_field(bytes = "8..=9", endian = "lsb")]
+    pub right_trigger_speed: Integer<u16, packed_bits::Bits<16>>,
+    #[packed_field(bytes = "10")]
+    pub left_gain: i8,
+    #[packed_field(bytes = "11")]
+    pub right_gain: i8,
+}
+
+impl PackedTriggerVibrationExtended {
+    pub fn new() -> Self {
+        Self {
+            cmd_id: ReportType::TriggerVibrationExtended as u8,
+            report_size: 10,
+            left_speed: Integer::from_primitive(0),
+            right_speed: Integer::from_primitive(0),
+            left_trigger_speed: Integer::from_primitive(0),
+            right_trigger_speed: Integer::from_primitive(0),
+            left_gain: 0,
+            right_gain: 0,
+        }
+    }
+
+    /// Combine the per-side rumble and trigger speeds into a plain rumble
+    /// report for devices without dedicated trigger motors
+    pub fn combined_rumble(&self) -> PackedTriggerVibration {
+        PackedTriggerVibration {
+            left_speed: Integer::from_primitive(
+                (self.left_speed.to_primitive() + self.left_trigger_speed.to_primitive())
+                    .min(u16::MAX),
+            ),
+            right_speed: Integer::from_primitive(
+                (self.right_speed.to_primitive() + self.right_trigger_speed.to_primitive())
+                    .min(u16::MAX),
+            ),
+            left_gain: self.left_gain,
+            right_gain: self.right_gain,
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for PackedTriggerVibrationExtended {
     fn default() -> Self {
         Self::new()
     }
@@ -738,7 +837,7 @@ impl Default for PackedRumbleReport {
 
 #[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
 #[packed_struct(bit_numbering = "msb0", size_bytes = "64")]
-pub struct PackedHapticReport {
+pub struct PackedTriggerHapticPulse {
     #[packed_field(bytes = "0")]
     pub cmd_id: u8,
     #[packed_field(bytes = "1")]
@@ -757,14 +856,36 @@ pub struct PackedHapticReport {
     pub unk_7: u8,
     #[packed_field(bytes = "8")]
     pub unk_8: u8,
+    #[packed_field(bytes = "9")]
+    pub unk_9: u8,
+    #[packed_field(bytes = "10")]
+    pub unk_10: u8,
+    #[packed_field(bytes = "11")]
+    pub unk_11: u8,
     #[packed_field(bytes = "12")]
     pub unk_12: u8,
+    #[packed_field(bytes = "13")]
+    pub unk_13: u8,
+    #[packed_field(bytes = "14")]
+    pub unk_14: u8,
+    #[packed_field(bytes = "15")]
+    pub unk_15: u8,
+    #[packed_field(bytes = "16")]
+    pub unk_16: u8,
+    #[packed_field(bytes = "17")]
+    pub unk_17: u8,
+    #[packed_field(bytes = "18")]
+    pub unk_18: u8,
+    #[packed_field(bytes = "19")]
+    pub unk_19: u8,
+    #[packed_field(bytes = "20")]
+    pub unk_20: u8,
 }
 
-impl PackedHapticReport {
+impl PackedTriggerHapticPulse {
     pub fn new() -> Self {
         Self {
-            cmd_id: ReportType::TriggerHapticCommand as u8,
+            cmd_id: ReportType::TriggerHapticPulse as u8,
             report_size: 13,
             side: PadSide::Left,
             cmd_type: CommandType::Off,
@@ -773,12 +894,23 @@ impl PackedHapticReport {
             unk_6: 95,
             unk_7: 204,
             unk_8: 3,
+            unk_9: 0,
+            unk_10: 0,
+            unk_11: 0,
             unk_12: 16,
+            unk_13: 0,
+            unk_14: 0,
+            unk_15: 0,
+            unk_16: 0,
+            unk_17: 0,
+            unk_18: 0,
+            unk_19: 0,
+            unk_20: 0,
         }
     }
 }
 
-impl Default for PackedHapticReport {
+impl Default for PackedTriggerHapticPulse {
     fn default() -> Self {
         Self::new()
     }

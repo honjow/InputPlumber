@@ -1,0 +1,330 @@
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fmt::Debug,
+    time::Instant,
+};
+
+use evdev::{FFEffectData, FFEffectKind, InputEvent};
+use packed_struct::types::SizedInteger;
+
+use crate::{
+    drivers::{
+        dualsense::hid_report::SetStatePackedOutputData,
+        legion_go_s::{event, xinput_driver::XInputDriver},
+        steam_deck::hid_report::{CommandType, PackedTriggerHapticPulse, PadSide},
+    },
+    input::{
+        capability::{Capability, Gamepad, GamepadAxis, GamepadButton, GamepadTrigger},
+        event::native::NativeEvent,
+        output_capability::{Haptic, OutputCapability},
+        output_event::OutputEvent,
+        source::{
+            haptic_duration, haptic_gain, magnitude, EventCapability, HapticPulseSeries,
+            HapticState, InputError, OutputError, SourceInputDevice, SourceOutputDevice,
+            HAPTIC_NOMINAL_PERCENT,
+        },
+    },
+    udev::device::UdevDevice,
+};
+
+/// Legion Go Controller source device implementation
+pub struct LegionGoSXInputController {
+    driver: XInputDriver,
+    ff_evdev_effects: HashMap<i16, FFEffectData>,
+    haptic_state: Option<HapticState>,
+}
+
+impl LegionGoSXInputController {
+    /// Create a new Legion controller source device with the given udev
+    /// device information
+    pub fn new(device_info: UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let driver = XInputDriver::new(device_info.devnode())?;
+        Ok(Self {
+            driver,
+            ff_evdev_effects: HashMap::new(),
+            haptic_state: None,
+        })
+    }
+
+    /// Write a rumble event to the driver
+    fn write_rumble(
+        driver: &mut XInputDriver,
+        weak: u8,
+        strong: u8,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let event = event::OutputEvent::Rumble { weak, strong };
+        driver.write_event(&event)
+    }
+
+    /// Process the given evdev force feedback event.
+    fn process_evdev_ff(&mut self, input_event: InputEvent) -> Result<(), Box<dyn Error>> {
+        // Get the code (effect id) and value of the event
+        let (code, value) =
+            if let evdev::EventSummary::ForceFeedback(_, code, value) = input_event.destructure() {
+                (code, value)
+            } else {
+                log::debug!("Unhandled evdev output event: {:?}", input_event);
+                return Ok(());
+            };
+
+        // Find the effect data for this event
+        let effect_id = code.0 as i16;
+        let Some(effect_data) = self.ff_evdev_effects.get(&effect_id) else {
+            log::warn!("No effect id found: {}", code.0);
+            return Ok(());
+        };
+
+        // The value determines if the effect should be playing or not.
+        if value == 0 {
+            self.haptic_state = None;
+            if let Err(e) = Self::write_rumble(&mut self.driver, 0, 0) {
+                log::debug!("Failed to stop haptic rumble: {:?}", e);
+                return Ok(());
+            }
+        }
+
+        // Perform the rumble based on the effect
+        // TODO: handle effect duration, etc.
+        match effect_data.kind {
+            FFEffectKind::Damper => (),
+            FFEffectKind::Inertia => (),
+            FFEffectKind::Constant {
+                level: _,
+                envelope: _,
+            } => (),
+            FFEffectKind::Ramp {
+                start_level: _,
+                end_level: _,
+                envelope: _,
+            } => (),
+            FFEffectKind::Periodic {
+                waveform: _,
+                period: _,
+                magnitude: _,
+                offset: _,
+                phase: _,
+                envelope: _,
+            } => (),
+            FFEffectKind::Spring { condition: _ } => (),
+            FFEffectKind::Friction { condition: _ } => (),
+            FFEffectKind::Rumble {
+                strong_magnitude,
+                weak_magnitude,
+            } => {
+                // Set rumble values based on the effect data
+                let strong = (strong_magnitude / 256) as u8;
+                let weak = (weak_magnitude / 256) as u8;
+
+                // Do rumble
+                if let Err(e) = Self::write_rumble(&mut self.driver, weak, strong) {
+                    let err = format!("Failed to do haptic rumble: {e:?}");
+                    return Err(err.into());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Process dualsense force feedback output reports
+    fn process_dualsense_ff(
+        &mut self,
+        report: SetStatePackedOutputData,
+    ) -> Result<(), Box<dyn Error>> {
+        // The DualSense report carries per-motor speeds in FF convention
+        if let Err(e) = Self::write_rumble(
+            &mut self.driver,
+            report.rumble_emulation_right,
+            report.rumble_emulation_left,
+        ) {
+            let err = format!("Failed to do haptic rumble: {e:?}");
+            return Err(err.into());
+        }
+
+        Ok(())
+    }
+
+    fn process_haptic_ff(
+        &mut self,
+        report: PackedTriggerHapticPulse,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if report.cmd_type == CommandType::Off {
+            self.haptic_state = None;
+            Self::write_rumble(&mut self.driver, 0, 0)?;
+            return Ok(());
+        }
+
+        let new_gain = haptic_gain(report.gain, u8::MAX as f64, HAPTIC_NOMINAL_PERCENT) as u8;
+
+        let (weak, strong) = match report.side {
+            PadSide::Left => (0, new_gain),
+            PadSide::Right => (new_gain, 0),
+            PadSide::Both => (new_gain, new_gain),
+        };
+        Self::write_rumble(&mut self.driver, weak, strong)?;
+
+        // Level-based motors need a scheduled stop
+        self.haptic_state = Some(HapticState::Stop(Instant::now() + haptic_duration(&report)));
+
+        Ok(())
+    }
+}
+
+impl SourceInputDevice for LegionGoSXInputController {
+    /// Poll the source device for input events
+    fn poll(&mut self) -> Result<Vec<NativeEvent>, InputError> {
+        if let Some(state) = &mut self.haptic_state {
+            match state {
+                HapticState::Stop(stop_at) => {
+                    if Instant::now() >= *stop_at {
+                        self.haptic_state = None;
+                        let _ = Self::write_rumble(&mut self.driver, 0, 0);
+                    }
+                }
+                HapticState::Start(series) => {
+                    if let Some((weak, strong)) = series.advance(Instant::now()) {
+                        let _ = Self::write_rumble(&mut self.driver, weak, strong);
+                    }
+                    if series.is_finished() {
+                        self.haptic_state = None;
+                    }
+                }
+            }
+        }
+
+        let events = self.driver.poll()?;
+        let native_events = translate_events(events);
+        Ok(native_events)
+    }
+
+    /// Returns the possible input events this device is capable of emitting
+    fn update_event_filter(&mut self, events: HashSet<Capability>) -> Result<(), InputError> {
+        let filtered = events
+            .iter()
+            .filter_map(EventCapability::from_capability)
+            .collect();
+        self.driver.update_filtered_events(filtered);
+        Ok(())
+    }
+
+    fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
+        Ok(CAPABILITIES.into())
+    }
+}
+
+impl SourceOutputDevice for LegionGoSXInputController {
+    fn get_output_capabilities(&self) -> Result<Vec<OutputCapability>, OutputError> {
+        Ok(vec![
+            OutputCapability::ForceFeedback,
+            OutputCapability::Haptics(Haptic::TrackpadLeft),
+            OutputCapability::Haptics(Haptic::TrackpadRight),
+        ])
+    }
+
+    /// Write the given output event to the source device. Output events are
+    /// events that flow from an application (like a game) to the physical
+    /// input device, such as force feedback events.
+    fn write_event(&mut self, event: OutputEvent) -> Result<(), OutputError> {
+        log::trace!("Received output event: {:?}", event);
+        match event {
+            OutputEvent::Evdev(input_event) => {
+                self.process_evdev_ff(input_event)?;
+            }
+            OutputEvent::DualSense(report) => {
+                log::debug!("Received DualSense output report");
+                if report.use_rumble_not_haptics || report.enable_improved_rumble_emulation {
+                    self.process_dualsense_ff(report)?;
+                }
+            }
+            OutputEvent::Uinput(_) => (),
+            OutputEvent::TriggerHapticPulse(report) => self.process_haptic_ff(report)?,
+            OutputEvent::TriggerRepeatedHapticPulse(report) => {
+                let series = HapticPulseSeries::new(&report, u8::MAX);
+                let (weak, strong) = series.magnitudes();
+                Self::write_rumble(&mut self.driver, weak, strong)?;
+                self.haptic_state = Some(HapticState::Start(series));
+            }
+            OutputEvent::TriggerVibration(report) => {
+                let strong =
+                    magnitude(report.left_speed.to_primitive(), report.left_gain, 255.0) as u8;
+                let weak =
+                    magnitude(report.right_speed.to_primitive(), report.right_gain, 255.0) as u8;
+                log::trace!("Writing rumble strong={strong} weak={weak}");
+                Self::write_rumble(&mut self.driver, weak, strong)?;
+            }
+            OutputEvent::TriggerVibrationExtended(report) => {
+                let combined = report.combined_rumble();
+                let strong = magnitude(
+                    combined.left_speed.to_primitive(),
+                    combined.left_gain,
+                    255.0,
+                ) as u8;
+                let weak = magnitude(
+                    combined.right_speed.to_primitive(),
+                    combined.right_gain,
+                    255.0,
+                ) as u8;
+                log::trace!("Writing rumble strong={strong} weak={weak}");
+                Self::write_rumble(&mut self.driver, weak, strong)?;
+            }
+            OutputEvent::GenericRumble {
+                weak_magnitude,
+                strong_magnitude,
+            } => {
+                Self::write_rumble(
+                    &mut self.driver,
+                    (weak_magnitude / 256) as u8,
+                    (strong_magnitude / 256) as u8,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl Debug for LegionGoSXInputController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LegionGoSController").finish()
+    }
+}
+
+/// Translate the given Legion Go events into native events
+fn translate_events(events: Vec<event::Event>) -> Vec<NativeEvent> {
+    events.into_iter().filter_map(translate_event).collect()
+}
+
+/// Translate the given Legion Go event into a native event
+fn translate_event(event: event::Event) -> Option<NativeEvent> {
+    let value = event.to_value()?;
+    Some(NativeEvent::new(event.to_capability(), value))
+}
+
+/// List of all capabilities that the Legion Go driver implements
+pub const CAPABILITIES: &[Capability] = &[
+    Capability::Gamepad(Gamepad::Axis(GamepadAxis::LeftStick)),
+    Capability::Gamepad(Gamepad::Axis(GamepadAxis::RightStick)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadDown)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadLeft)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadRight)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::DPadUp)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::East)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::Guide)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftBumper)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftPaddle1)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftStick)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::LeftTrigger)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::North)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::QuickAccess)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::RightBumper)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::RightPaddle1)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::RightStick)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::RightTrigger)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::Select)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::South)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::Start)),
+    Capability::Gamepad(Gamepad::Button(GamepadButton::West)),
+    Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::LeftTrigger)),
+    Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTrigger)),
+];
