@@ -4,7 +4,8 @@
 //! backup using RENAME_NOREPLACE, and a pre-created, journaled replacement
 //! is published with link(2), which fails if anything has occupied the name.
 //! This emits MOVED_FROM + CREATE in the public directory, and DELETE_SELF
-//! on the old inode once its private backup is removed. It does not revoke
+//! on the old inode only if it is later discarded on true unplug. The
+//! original inode remains available so unhide restores devtmpfs ownership. It does not revoke
 //! an already open file descriptor; clients must observe the events.
 use super::{
     is_recordable_type, path_absent, read_hidden_record, record_hidden_node, restored_node_path,
@@ -59,6 +60,7 @@ enum Phase {
     Moved,
     Linked,
     Committed,
+    Restoring,
     Retiring,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -308,6 +310,9 @@ impl Transaction {
         if journal.phase == Phase::Retiring {
             return self.recover_retiring(journal, backend);
         }
+        if journal.phase == Phase::Restoring {
+            return self.recover_restoring(journal, backend);
+        }
         if !path_absent(&self.retired())? {
             return Err(other("retired node without retirement journal"));
         }
@@ -358,6 +363,11 @@ impl Transaction {
             RegistrationState::Changed => {
                 // A new registration already exists. Do not delete its public
                 // node (even if the old synthetic inode is still there).
+                if new_public {
+                    return Err(other(
+                        "stale synthetic public inode still requires retirement",
+                    ));
+                }
                 return self.invalidate_and_finish(journal, backend);
             }
             RegistrationState::Current => (),
@@ -366,16 +376,10 @@ impl Transaction {
             let Some(new) = journal.new else {
                 return Err(other("missing replacement identity"));
             };
-            if journal.phase == Phase::Intent || (!old_backup && journal.phase != Phase::Committed)
-            {
-                return Err(other("replacement appeared before verified backup"));
-            }
-            // Committed + missing attrs can only mean an earlier unhide
-            // completed or a record was removed; never recreate lost attrs.
-            if journal.phase == Phase::Committed && backend.current_attrs().is_none() {
-                self.clean_private(journal, backend)?;
-                self.remove_directory()?;
-                return Ok(Recovery::None);
+            if journal.phase == Phase::Intent || !old_backup {
+                return Err(other(
+                    "replacement appeared without verified original backup",
+                ));
             }
             if journal.phase != Phase::Committed {
                 backend.commit_attrs(journal.old, new)?;
@@ -386,10 +390,15 @@ impl Transaction {
                     "committed transaction has conflicting recovery attributes",
                 ));
             }
-            self.clean_private(journal, backend)?;
+            // Retain the original kernel-owned inode until unhide or proven
+            // unplug. Only retire the extra private link to the synthetic.
+            Self::remove_known(&self.prepared(), new, backend)?;
             return Ok(Recovery::Recreated);
         }
         if public.is_none() && old_backup {
+            if journal.phase == Phase::Committed {
+                return Err(other("committed synthetic node missing from known paths"));
+            }
             // Failed publication or interrupted move: return the old inode.
             rename_noreplace(&self.backup(), &self.canonical)?;
             if !Self::matches(&self.canonical, journal.old, backend)? {
@@ -488,24 +497,25 @@ impl Transaction {
             self.write_journal(journal)?;
             return self.recover(backend);
         }
-        if new_private && public.is_none() && state != RegistrationState::Missing {
+        if new_public && state == RegistrationState::Changed {
+            return Err(other(
+                "stale synthetic inode still occupies registered public name",
+            ));
+        }
+        if new_private && public.is_none() && state == RegistrationState::Current {
             let metadata = private.as_ref().unwrap();
             if backend.can_return_foreign(metadata) {
                 rename_noreplace(&retired, &self.canonical)?;
                 if !Self::matches(&self.canonical, new, backend)? {
                     return Err(other("retired return identity changed"));
                 }
-                if state == RegistrationState::Current {
-                    journal.phase = if backend.current_attrs() == Some(new) {
-                        Phase::Committed
-                    } else {
-                        Phase::Linked
-                    };
-                    self.write_journal(journal)?;
-                    return self.recover(backend);
-                }
-                // Same name/dev_t with a new registration: keep the current
-                // node, discard old attributes and let udev recompute defaults.
+                journal.phase = if backend.current_attrs() == Some(new) {
+                    Phase::Committed
+                } else {
+                    Phase::Linked
+                };
+                self.write_journal(journal)?;
+                return self.recover(backend);
             }
         }
         // No public inode is ever removed here. Known private nodes may be
@@ -564,6 +574,7 @@ impl Transaction {
         };
         if journal.phase != Phase::Committed
             || backend.current_attrs() != Some(new)
+            || !Self::matches(&self.backup(), journal.old, backend)?
             || !backend.registration_matches(&journal)?
             || !path_absent(&self.canonical)?
             || !Self::matches(moved, new, backend)?
@@ -592,23 +603,132 @@ impl Transaction {
         Ok(())
     }
 
-    /// Called only after the caller has removed the hide rules. Keep the
-    /// committed journal until exact restoration of the replacement succeeds.
+    /// Called only after the caller has removed the hide rules. Returning
+    /// the original inode keeps devtmpfs ownership after the daemon stops.
     fn restore_committed(&self, backend: &impl Backend) -> io::Result<()> {
-        let journal = self.read_journal()?;
-        let Some(new) = journal.new else {
-            return Err(other("no published replacement"));
-        };
+        let mut journal = self.read_journal()?;
+        let new = journal
+            .new
+            .ok_or_else(|| other("no published replacement"))?;
         if journal.phase != Phase::Committed
             || backend.current_attrs() != Some(new)
             || !backend.registration_matches(&journal)?
             || !Self::matches(&self.canonical, new, backend)?
+            || !Self::matches(&self.backup(), journal.old, backend)?
         {
             return Err(other(
                 "replacement identity or recovery record changed before unhide",
             ));
         }
-        backend.restore_attrs(&self.canonical, new, &journal)
+        journal.phase = Phase::Restoring;
+        self.write_journal(journal)?;
+        match self.recover_restoring(journal, backend)? {
+            Recovery::None => Ok(()),
+            Recovery::Stale | Recovery::Recreated => {
+                Err(other("registration changed during restoration"))
+            }
+        }
+    }
+
+    fn recover_restoring(
+        &self,
+        mut journal: Journal,
+        backend: &impl Backend,
+    ) -> io::Result<Recovery> {
+        let new = journal
+            .new
+            .ok_or_else(|| other("missing restoring identity"))?;
+        let public = Self::metadata(&self.canonical)?;
+        let old_backup = Self::matches(&self.backup(), journal.old, backend)?;
+        let old_public = Self::matches(&self.canonical, journal.old, backend)?;
+        let new_public = Self::matches(&self.canonical, new, backend)?;
+        let new_retired = Self::matches(&self.retired(), new, backend)?;
+        if (!old_backup && !path_absent(&self.backup())?)
+            || (!new_retired && !path_absent(&self.retired())?)
+            || (old_backup && old_public)
+            || (new_public && new_retired)
+        {
+            return Err(other("conflicting inode in reverse recreation transaction"));
+        }
+        let state = backend.registration_state(&journal)?;
+        if state != RegistrationState::Current {
+            // Do not grant original attrs to an inode belonging to a changed
+            // registration. Retire only our exact synthetic, on proven absence.
+            if new_public {
+                if state == RegistrationState::Changed {
+                    return Err(other(
+                        "stale synthetic inode still occupies registered public name",
+                    ));
+                }
+                journal.phase = Phase::Retiring;
+                self.write_journal(journal)?;
+                return self.recover_retiring(journal, backend);
+            }
+            if old_public && state == RegistrationState::Changed {
+                return Err(other("returned original has a changed registration"));
+            }
+            if old_public && state == RegistrationState::Missing {
+                if backend.registration_state(&journal)? != RegistrationState::Missing
+                    || !Self::matches(&self.canonical, journal.old, backend)?
+                    || !path_absent(&self.backup())?
+                {
+                    return Err(other("original registration changed before retirement"));
+                }
+                rename_noreplace(&self.canonical, &self.backup())?;
+                if !Self::matches(&self.backup(), journal.old, backend)? {
+                    return Err(other("foreign original raced into retirement"));
+                }
+                if backend.registration_state(&journal)? == RegistrationState::Current {
+                    return self.recover_restoring(journal, backend);
+                }
+            }
+            return self.invalidate_and_finish(journal, backend);
+        }
+        let attrs = backend.current_attrs();
+        if attrs.is_some_and(|a| a != new && a != journal.old) {
+            return Err(other("conflicting attrs during reverse recreation"));
+        }
+        if new_public {
+            if !old_backup
+                || attrs != Some(new)
+                || !backend.registration_matches(&journal)?
+                || !Self::matches(&self.canonical, new, backend)?
+            {
+                return Err(other("cannot verify original backup before reverse move"));
+            }
+            rename_noreplace(&self.canonical, &self.retired())?;
+            if !Self::matches(&self.retired(), new, backend)? {
+                return Err(other("foreign inode raced into reverse move"));
+            }
+            return self.recover_restoring(journal, backend);
+        }
+        if public.is_none() {
+            if !old_backup || !new_retired || !backend.registration_matches(&journal)? {
+                return Err(other(
+                    "missing verified original or replacement during reverse move",
+                ));
+            }
+            rename_noreplace(&self.backup(), &self.canonical)?;
+            if !Self::matches(&self.canonical, journal.old, backend)? {
+                return Err(other("returned original identity changed"));
+            }
+            return self.recover_restoring(journal, backend);
+        }
+        if !old_public {
+            return Err(other(
+                "foreign public node prevents restoring original inode",
+            ));
+        }
+        // Crash after invalidation or synthetic private cleanup: journal and
+        // exact returned original inode still authorize idempotent restoration.
+        if attrs.is_some() {
+            backend.commit_attrs(new, journal.old)?;
+        }
+        backend.restore_attrs(&self.canonical, journal.old, &journal)?;
+        backend.invalidate_attrs(journal.old, journal.new)?;
+        self.clean_private(journal, backend)?;
+        self.remove_directory()?;
+        Ok(Recovery::None)
     }
 
     fn run(
@@ -1314,22 +1434,22 @@ mod tests {
             fs::metadata(&f.tx.canonical).unwrap().permissions().mode() & 0o7777,
             0
         );
-        assert!(path_absent(&f.tx.backup()).unwrap());
+        assert!(f.old.matches(&fs::metadata(f.tx.backup()).unwrap()));
         assert!(path_absent(&f.tx.prepared()).unwrap());
         assert_eq!(f.tx.read_journal().unwrap().phase, Phase::Committed);
         // Running recovery for a second hide does not generate a third inode.
         assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::Recreated);
         assert_eq!(f.backend.attrs.get(), Some(new));
         assert!(new.matches(&fs::metadata(&f.tx.canonical).unwrap()));
-        // The actual restoration helper binds mode updates to the new inode.
+        // Restore original devtmpfs inode, then remove synthetic.
         f.tx.restore_committed(&f.backend).unwrap();
         assert_eq!(
             fs::metadata(&f.tx.canonical).unwrap().permissions().mode() & 0o7777,
             f.old.mode
         );
-        f.backend.attrs.set(None);
-        // Crash after unhide removed the attrs but before journal cleanup:
-        // never recreate permissions from a committed journal.
+        assert!(f.old.matches(&fs::metadata(&f.tx.canonical).unwrap()));
+        assert!(f.backend.attrs.get().is_none());
+        // Completed unhide is idempotent.
         assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::None);
         assert!(path_absent(&f.tx.dir).unwrap());
         assert!(f.backend.attrs.get().is_none());
@@ -1397,7 +1517,7 @@ mod tests {
                 .new
                 .unwrap()
                 .matches(&fs::metadata(&f.tx.canonical).unwrap()));
-            assert!(path_absent(&f.tx.backup()).unwrap());
+            assert!(f.old.matches(&fs::metadata(f.tx.backup()).unwrap()));
             assert!(path_absent(&f.tx.prepared()).unwrap());
         }
     }
@@ -1434,7 +1554,7 @@ mod tests {
             }
             assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::Recreated);
             assert_eq!(f.backend.attrs.get(), journal.new);
-            assert!(path_absent(&f.tx.backup()).unwrap());
+            assert!(f.old.matches(&fs::metadata(f.tx.backup()).unwrap()));
         }
     }
 
@@ -1514,8 +1634,9 @@ mod tests {
         let f = Fixture::new();
         let journal = f.linked(true);
         f.backend.registration.set(Some(false));
-        assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::Stale);
-        assert!(f.backend.attrs.get().is_none());
+        assert!(f.tx.recover(&f.backend).is_err());
+        assert_eq!(f.backend.attrs.get(), Some(f.old));
+        assert!(f.tx.journal_path().exists());
         assert!(journal
             .new
             .unwrap()
@@ -1611,12 +1732,18 @@ mod tests {
         drop(old_fd);
         let after_close = drain(inotify.as_raw_fd());
         eprintln!("inotify with held old fd: {before_close:?}; after close: {after_close:?}");
-        // On Linux the watched unlinked inode may emit DELETE_SELF only
-        // once the last open fd is closed. Report the actual observation.
-        assert!(before_close
+        // Original is retained: no DELETE_SELF on hide.
+        assert!(!before_close
             .iter()
             .chain(after_close.iter())
             .any(|(wd, mask, _)| *wd == old_wd && mask & libc::IN_DELETE_SELF != 0));
+        f.tx.restore_committed(&f.backend).unwrap();
+        assert!(f.old.matches(&fs::metadata(&f.tx.canonical).unwrap()));
+        let restored = drain(inotify.as_raw_fd());
+        eprintln!("inotify after original restore: {restored:?}");
+        assert!(restored.iter().any(|(wd, mask, name)| *wd == dir_wd
+            && mask & libc::IN_MOVED_TO != 0
+            && name == "event123"));
     }
 
     #[test]
@@ -1671,7 +1798,6 @@ mod tests {
         let f = Fixture::new();
         f.hide();
         f.tx.run(f.old, REG, &f.backend).unwrap();
-        let new = f.backend.attrs.get().unwrap();
         let moved_dir = f.root.join("sources");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -1682,7 +1808,7 @@ mod tests {
         assert!(f.tx.recover_committed_moved(&moved, &f.backend).unwrap());
         f.tx.return_committed_moved(&moved, &f.backend).unwrap();
         f.tx.restore_committed(&f.backend).unwrap();
-        assert!(new.matches(&fs::metadata(&f.tx.canonical).unwrap()));
+        assert!(f.old.matches(&fs::metadata(&f.tx.canonical).unwrap()));
         assert_eq!(
             fs::metadata(&f.tx.canonical).unwrap().permissions().mode() & 0o7777,
             f.old.mode
@@ -1820,5 +1946,98 @@ mod tests {
         assert!(path_absent(&moved).unwrap());
         assert!(path_absent(&f.tx.canonical).unwrap());
         assert!(f.backend.attrs.get().is_none());
+    }
+    #[test]
+    fn reverse_recreation_recovers_each_crash_window_and_original_identity() {
+        for stage in 0..=5 {
+            let f = Fixture::new();
+            f.hide();
+            f.tx.run(f.old, REG, &f.backend).unwrap();
+            let mut j = f.tx.read_journal().unwrap();
+            let new = j.new.unwrap();
+            j.phase = Phase::Restoring;
+            f.tx.write_journal(j).unwrap();
+            if stage >= 1 {
+                rename_noreplace(&f.tx.canonical, &f.tx.retired()).unwrap();
+            }
+            if stage >= 2 {
+                rename_noreplace(&f.tx.backup(), &f.tx.canonical).unwrap();
+            }
+            if stage >= 3 {
+                f.backend.commit_attrs(new, f.old).unwrap();
+            }
+            if stage >= 4 {
+                f.backend.restore_attrs(&f.tx.canonical, f.old, &j).unwrap();
+                f.backend.invalidate_attrs(f.old, Some(new)).unwrap();
+            }
+            if stage >= 5 {
+                fs::remove_file(f.tx.retired()).unwrap();
+            }
+            assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::None);
+            assert!(f.old.matches(&fs::metadata(&f.tx.canonical).unwrap()));
+            assert_eq!(
+                fs::metadata(&f.tx.canonical).unwrap().permissions().mode() & 0o7777,
+                f.old.mode
+            );
+            assert!(path_absent(&f.tx.dir).unwrap());
+            assert!(f.backend.attrs.get().is_none());
+        }
+    }
+
+    #[test]
+    fn reverse_recreation_foreign_public_preserved_and_no_stale_attributes() {
+        let f = Fixture::new();
+        f.hide();
+        f.tx.run(f.old, REG, &f.backend).unwrap();
+        let mut j = f.tx.read_journal().unwrap();
+        j.phase = Phase::Restoring;
+        f.tx.write_journal(j).unwrap();
+        rename_noreplace(&f.tx.canonical, &f.tx.retired()).unwrap();
+        let foreign = f.foreign_at_public();
+        assert!(f.tx.recover(&f.backend).is_err());
+        assert!(f.old.matches(&fs::metadata(f.tx.backup()).unwrap()));
+        f.backend.registration.set(Some(false));
+        assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::Stale);
+        assert!(foreign.matches(&fs::metadata(&f.tx.canonical).unwrap()));
+        assert_eq!(
+            fs::metadata(&f.tx.canonical).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn same_name_new_registration_cannot_discard_public_synthetic_tracking() {
+        let f = Fixture::new();
+        f.hide();
+        f.tx.run(f.old, REG, &f.backend).unwrap();
+        let j = f.tx.read_journal().unwrap();
+        f.backend.registration.set(Some(false));
+        assert!(f.tx.recover(&f.backend).is_err());
+        assert!(j
+            .new
+            .unwrap()
+            .matches(&fs::metadata(&f.tx.canonical).unwrap()));
+        assert!(f.old.matches(&fs::metadata(f.tx.backup()).unwrap()));
+        assert!(f.tx.journal_path().exists());
+        f.backend.missing.set(true);
+        assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::Stale);
+        assert!(path_absent(&f.tx.canonical).unwrap());
+        assert!(path_absent(&f.tx.dir).unwrap());
+    }
+
+    #[test]
+    fn reverse_returned_original_is_retired_on_proven_unplug() {
+        let f = Fixture::new();
+        f.hide();
+        f.tx.run(f.old, REG, &f.backend).unwrap();
+        let mut j = f.tx.read_journal().unwrap();
+        j.phase = Phase::Restoring;
+        f.tx.write_journal(j).unwrap();
+        rename_noreplace(&f.tx.canonical, &f.tx.retired()).unwrap();
+        rename_noreplace(&f.tx.backup(), &f.tx.canonical).unwrap();
+        f.backend.missing.set(true);
+        assert_eq!(f.tx.recover(&f.backend).unwrap(), Recovery::Stale);
+        assert!(path_absent(&f.tx.canonical).unwrap());
+        assert!(path_absent(&f.tx.dir).unwrap());
     }
 }
