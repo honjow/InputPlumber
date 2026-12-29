@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 pub mod device_test;
+mod recreate;
 #[cfg(test)]
 mod restore_test;
 #[cfg(test)]
@@ -36,7 +37,7 @@ const RULE_HIDE_DEVICE_LATE_PRIORITY: &str = "96";
 const RULES_PREFIX: &str = "/run/udev/rules.d";
 
 /// Node attributes saved before a device is hidden so they can be restored on unhide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct NodeAttributes {
     mode: u32,
     uid: u32,
@@ -76,6 +77,9 @@ fn valid_node_name(name: &str) -> bool {
             !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
         })
 }
+
+static RECREATE_OPERATION: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 static SAVED_PERMISSIONS: LazyLock<Mutex<HashMap<String, NodeAttributes>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -366,6 +370,36 @@ fn restore_hidden_node(name: &str, extra_key: Option<&str>) {
     if !matches!(trusted_directory(Path::new("/dev/inputplumber")), Ok(true)) {
         return;
     }
+    match recreate::recover(name) {
+        Ok(recreate::Recovery::Recreated) => {
+            // Recreated inode restoration additionally checks the kernel
+            // registration before and after applying saved attributes.
+            match recreate::restore_committed(name) {
+                Ok(()) => {
+                    if let Ok(mut saved) = SAVED_PERMISSIONS.lock() {
+                        saved.remove(&restored_node_path(name));
+                        if let Some(key) = extra_key {
+                            saved.remove(key);
+                        }
+                    }
+                    forget_hidden_node(name);
+                    if let Err(error) = recreate::forget_restored(name) {
+                        log::warn!(
+                            "Failed removing completed recreation record for {name}: {error}"
+                        );
+                    }
+                }
+                Err(error) => log::warn!("Cannot restore recreated node {name}: {error}"),
+            }
+            return;
+        }
+        Ok(recreate::Recovery::None) => (),
+        Ok(recreate::Recovery::Stale) => return,
+        Err(error) => {
+            log::warn!("Cannot restore {name}, recreation still needs recovery: {error}");
+            return;
+        }
+    }
     let dst_path = restored_node_path(name);
     let src_path = format!("{SOURCES_DIR}/{name}");
     let attrs = read_hidden_record(name)
@@ -418,6 +452,9 @@ fn restore_hidden_node(name: &str, extra_key: Option<&str>) {
                 }
             }
             forget_hidden_node(name);
+            if let Err(error) = recreate::forget_restored(name) {
+                log::warn!("Failed removing completed recreation record for {name}: {error}");
+            }
         }
         Err(error) => log::warn!("Failed restoring {name}; preserving retry record: {error}"),
     }
@@ -580,6 +617,19 @@ fn is_known_moved_source(path: &str, flags: &[HideFlag]) -> bool {
 
 /// Hide the given input device from regular users.
 pub async fn hide_device(path: &str, flags: &[HideFlag]) -> Result<(), Box<dyn Error>> {
+    let _operation = RECREATE_OPERATION.lock().await;
+    // A crash can leave the canonical path absent between move and link.
+    // Recover before udevadm info attempts to read the public path.
+    let mut stale_recreation = false;
+    if let Some(name) = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| valid_node_name(n))
+    {
+        if path == restored_node_path(name) && recreate::pending(name) {
+            stale_recreation = recreate::recover(name)? == recreate::Recovery::Stale;
+        }
+    }
     if is_known_moved_source(path, flags) {
         return Ok(());
     }
@@ -602,6 +652,9 @@ pub async fn hide_device(path: &str, flags: &[HideFlag]) -> Result<(), Box<dyn E
 
     if !valid_node_name(&name) {
         return Err("Invalid device name".into());
+    }
+    if stale_recreation {
+        recreate::refresh_stale(&name, &subsystem).await?;
     }
     // Save the current exact node before rules can change mode or ownership.
     // Never infer original attributes from a symlink, regular file or mode-000 node.
@@ -739,11 +792,30 @@ pub async fn hide_device(path: &str, flags: &[HideFlag]) -> Result<(), Box<dyn E
     );
     fs::write(rule_path, late_rule)?;
 
-    // Do not unlink/recreate device nodes: the 0.86.1 upstream path changes inode
-    // and cannot yet preserve identity-bound crash recovery. Existing managed
-    // devices retain SkorionOS hide semantics pending physical Steam/hotplug tests.
-    // Reload udev
-    reload_children(parent).await?;
+    let replace = flags.contains(&HideFlag::ChangePermissions)
+        && !flags.contains(&HideFlag::MoveSourceDevice);
+    if replace {
+        // Upstream 04df1e4 requires actual rule application before recreation.
+        // Wait for udev to finish changing permissions and creating the link.
+        reload_children_settled(parent).await?;
+        if let Some((_, attrs)) = read_hidden_record(&name) {
+            match recreate::recover(&name)? {
+                recreate::Recovery::Recreated => (),
+                recreate::Recovery::Stale => {
+                    return Err("device registration changed during hide".into())
+                }
+                recreate::Recovery::None => {
+                    if recreate::replace(&name, attrs)? == recreate::Recovery::Stale {
+                        return Err("device registration changed during recreation".into());
+                    }
+                }
+            }
+        } else {
+            log::warn!("Skipping node replacement for {name}: no trusted original attributes");
+        }
+    } else {
+        reload_children(parent).await?;
+    }
 
     Ok(())
 }
@@ -775,8 +847,34 @@ fn remove_hide_rules_checked(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Retire a synthetic inode after a real device-removal event. Independent
+/// sysfs checks inside recreate still distinguish disappearance from read errors.
+pub async fn retire_removed_recreation(name: &str) {
+    let _operation = RECREATE_OPERATION.lock().await;
+    match recreate::retire_removed(name) {
+        Ok(recreate::Recovery::Stale) => {
+            // A new registration may have appeared while the old synthetic
+            // inode was being retired. If the public name exists, refresh
+            // defaults from udev; do not carry over the retired record.
+            if matches!(path_absent(Path::new(&restored_node_path(name))), Ok(false)) {
+                let subsystem = if name.starts_with("hidraw") {
+                    "hidraw"
+                } else {
+                    "input"
+                };
+                if let Err(error) = recreate::refresh_stale(name, subsystem).await {
+                    log::warn!("Could not refresh {name} after retirement: {error}");
+                }
+            }
+        }
+        Ok(_) => (),
+        Err(error) => log::warn!("Recreated node {name} could not be retired yet: {error}"),
+    }
+}
+
 /// Unhide the given device
 pub async fn unhide_device(path: String) -> Result<(), Box<dyn Error>> {
+    let _operation = RECREATE_OPERATION.lock().await;
     let device = get_device(path.clone()).await.ok();
     let name = device
         .as_ref()
@@ -800,6 +898,7 @@ pub async fn unhide_device(path: String) -> Result<(), Box<dyn Error>> {
 
 /// Unhide all devices hidden by InputPlumber
 pub async fn unhide_all() -> Result<(), Box<dyn Error>> {
+    let _operation = RECREATE_OPERATION.lock().await;
     // Remove all created udev rules
     if let Ok(entries) = fs::read_dir(RULES_PREFIX) {
         for entry in entries.flatten() {
@@ -815,7 +914,7 @@ pub async fn unhide_all() -> Result<(), Box<dyn Error>> {
 
     // Restore every node on record, whether it was hidden by permissions or moved aside.
     let mut names: HashSet<String> = HashSet::new();
-    for dir in [HIDDEN_DIR, SOURCES_DIR] {
+    for dir in [HIDDEN_DIR, SOURCES_DIR, recreate::RECREATE_DIR] {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -834,7 +933,7 @@ pub async fn unhide_all() -> Result<(), Box<dyn Error>> {
         restore_hidden_node(&name, None);
     }
 
-    for dir in [HIDDEN_DIR, SOURCES_DIR] {
+    for dir in [HIDDEN_DIR, SOURCES_DIR, recreate::RECREATE_DIR] {
         let _ = fs::remove_dir(dir);
     }
 
@@ -843,6 +942,14 @@ pub async fn unhide_all() -> Result<(), Box<dyn Error>> {
         .map(|saved| saved.keys().cloned().collect())
         .unwrap_or_default();
     for path in remaining {
+        // Do not bypass a pending recreation journal through the in-memory fallback.
+        if Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(recreate::pending)
+        {
+            continue;
+        }
         restore_saved_permissions(&path);
     }
 
@@ -863,7 +970,7 @@ fn tracked_device_name(path: &str) -> Option<String> {
         .lock()
         .map(|saved| saved.contains_key(path))
         .unwrap_or(false);
-    if tracked || read_hidden_record(name).is_some() {
+    if tracked || read_hidden_record(name).is_some() || recreate::pending(name) {
         Some(name.to_owned())
     } else {
         None
@@ -887,6 +994,29 @@ fn restore_saved_permissions_impl(path: &str, require_char_device: bool) {
         }
         Err(error) => log::warn!("Failed restoring {path}: {error}"),
     }
+}
+
+/// Apply both hide stages before replacing the node. A reload alone does not
+/// change existing nodes, and a non-settled trigger can race the permissions.
+async fn reload_children_settled(parent: String) -> Result<(), Box<dyn Error>> {
+    reload_rules().await?;
+    for action in ["remove", "add"] {
+        let mut command = Command::new("udevadm");
+        command.kill_on_drop(true).args([
+            "trigger",
+            "--action",
+            action,
+            "--settle",
+            "-b",
+            parent.as_str(),
+        ]);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await??;
+        if !result.status.success() {
+            return Err(format!("udevadm trigger {action} failed for {parent}").into());
+        }
+    }
+    Ok(())
 }
 
 /// Trigger udev to evaluate rules on the children of the given parent device path.

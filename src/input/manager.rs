@@ -1758,6 +1758,10 @@ impl Manager {
             return Ok(());
         }
 
+        if !syspath.exists() {
+            udev::retire_removed_recreation(&sys_name).await;
+        }
+
         // Signal that a source device was removed
         self.source_device_dbus_paths.remove(&id);
         self.on_source_device_removed(device.into(), id).await?;
